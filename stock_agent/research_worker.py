@@ -10,6 +10,10 @@ payloads are recorded as ``blocked`` with zero model calls. Model responses
 are read through the ``response_metadata`` contract, awaited-human tasks
 persist their full output, call audit, and every question before the handoff.
 ``execution_mode=replay`` skips the model call and is recorded as replay.
+Every blocked record separates the field-permission fact (``governance``)
+from the actual stop gate (``stop``) and states, per round, whether that
+round reached the client (``dispatch``); a later-round stop keeps the
+earlier rounds' dispatch evidence.
 """
 
 from __future__ import annotations
@@ -119,13 +123,28 @@ class _DispatchCancelled(ResearchWorkerError):
         self.cancelled_id = str(cancelled_id)
 
 
+class ExternalMinimizationRejected(ResearchWorkerError):
+    """The local minimization gate refused the exact outbound text.
+
+    ``label`` names the static needle class (``local path``, ``secret``, …),
+    never the offending text; ``code`` is its stable machine-readable form.
+    The gate runs AFTER the shared governance approved the fields, so the
+    rejection must not be read as a field-permission denial.
+    """
+
+    def __init__(self, label: str):
+        super().__init__("outbound payload failed the external minimization gate: {0}".format(label))
+        self.label = str(label)
+        self.code = re.sub(r"[^a-z0-9]+", "_", str(label).lower()).strip("_") or "unknown"
+
+
 def assert_payload_external_safe(text: str) -> None:
     """Belt-and-braces minimization gate behind the real governance screen."""
 
     lowered = str(text or "").lower()
     for label, needle in _EXTERNAL_FORBIDDEN:
         if needle.lower() in lowered:
-            raise ResearchWorkerError("outbound payload failed the external minimization gate: {0}".format(label))
+            raise ExternalMinimizationRejected(label)
 
 
 def _egress_carrier(task: Dict[str, Any], config: Dict[str, Any]) -> AnalyzedSignal:
@@ -742,6 +761,14 @@ def _run_research_task(
         # instead of inferring delivery from the global ``called`` flag.
         "context_rounds": [],
     }
+    # R28/KONM-164: each persisted record states, per round, whether that
+    # round actually reached the client boundary. This is separate from the
+    # field-permission fact in ``governance`` (which may stay ``approved``
+    # while the local minimization gate refuses the assembled text) and from
+    # the free-text ``error``. Earlier dispatched rounds stay listed when a
+    # later round is stopped before dispatch.
+    dispatch: Dict[str, Any] = {"round": 0, "state": "not_started", "rounds": []}
+    model_call["dispatch"] = dispatch
     if approved_role_prompt_sha256:
         model_call["role_prompt_sha256"] = approved_role_prompt_sha256
     # A cancelled/partially-cancelled ancestor forbids ANY outbound work here,
@@ -774,7 +801,40 @@ def _run_research_task(
             return {"status": str(fresh.get("status") or "failed"), "model_call": model_call,
                     "error": str(model_call["error"])}
 
+    def _start_round(round_index: int) -> None:
+        """Open this round's dispatch entry before any gate can stop it."""
+
+        dispatch["round"] = int(round_index)
+        dispatch["state"] = "pending"
+        dispatch["rounds"].append({"round": int(round_index), "state": "pending",
+                                   "reserved": False, "attempt_id": ""})
+
+    def _mark_dispatch(round_index: int, *, reserved: bool = False,
+                       attempt_id: str = "") -> None:
+        """Record what THIS round reached: reservation and/or dispatched row."""
+
+        if not dispatch["rounds"] or dispatch["rounds"][-1].get("round") != int(round_index):
+            return
+        entry = dispatch["rounds"][-1]
+        if reserved:
+            entry["reserved"] = True
+        if attempt_id:
+            entry["state"] = "dispatched"
+            entry["attempt_id"] = str(attempt_id)
+            dispatch["state"] = "dispatched"
+
+    def _finalize_dispatch() -> None:
+        """A stop before dispatch records the current round as not_dispatched."""
+
+        if dispatch["state"] == "pending":
+            dispatch["state"] = "not_dispatched"
+            if dispatch["rounds"]:
+                dispatch["rounds"][-1]["state"] = "not_dispatched"
+        elif dispatch["state"] == "not_started":
+            dispatch["state"] = "not_dispatched"
+
     def _fail(error: str, *, retryable: bool) -> Dict[str, Any]:
+        _finalize_dispatch()
         model_call["duration_seconds"] = round(time.perf_counter() - started, 3)
         fresh = store.fail(task_id, worker_id=worker_id, fencing_token=task["fencing_token"],
                            error=error, retryable=retryable, model_call=model_call)
@@ -783,9 +843,29 @@ def _run_research_task(
         # landed mid-run CANCELS; "failed" is only one of the outcomes.
         return {"status": str(fresh.get("status") or "failed"), "model_call": model_call, "error": error}
 
-    def _blocked(reason: str, governance: Dict[str, Any]) -> Dict[str, Any]:
+    def _blocked(reason: str, governance: Dict[str, Any], *,
+                 stop: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        _finalize_dispatch()
         model_call["governance"] = governance
         model_call["error"] = reason
+        # Machine-readable stop gate, kept separate from the field-permission
+        # fact above: governance may say ``approved`` while the assembled text
+        # is refused locally, and readers must be able to tell those apart
+        # without parsing the prose error. Only stable codes/labels go here —
+        # never the refused text or a private path.
+        record = dict(stop or {})
+        if not record:
+            record = {"gate": str(governance.get("gate") or "unknown"),
+                      "decision": str(governance.get("decision") or "denied")}
+            # Only a stable code is copied; prose denial reasons may quote the
+            # payload or a restricted entity, so they stay in ``error``/the
+            # governance record instead of the structured stop.
+            stable_reason = str(governance.get("reason") or "")
+            if re.fullmatch(r"[a-z0-9_]+", stable_reason):
+                record["reason"] = stable_reason
+        if dispatch["round"]:
+            record.setdefault("round", int(dispatch["round"]))
+        model_call["stop"] = record
         model_call["duration_seconds"] = round(time.perf_counter() - started, 3)
         fresh = store.mark_blocked(task_id, worker_id=worker_id, fencing_token=task["fencing_token"],
                                    error=reason, model_call=model_call)
@@ -849,6 +929,7 @@ def _run_research_task(
                 fencing_token=task["fencing_token"], attempt=attempt)
             if not reservation.get("reserved"):
                 raise _BudgetExhausted(reservation)
+            _mark_dispatch(round_index, reserved=True)
             from .task_runtime.store import ATTEMPT_FAILED_KNOWN, ATTEMPT_OUTCOME_UNKNOWN, ATTEMPT_SUCCEEDED
 
             provider_timeout = int(provider.get("timeout") or llm_cfg.get("timeout") or 60)
@@ -871,6 +952,7 @@ def _run_research_task(
             attempt_id = str(invocation["attempt_id"])
             store.mark_invocation_dispatched(attempt_id, worker_id=worker_id,
                                              fencing_token=task["fencing_token"])
+            _mark_dispatch(round_index, attempt_id=attempt_id)
         round_started = time.perf_counter()
         runner = None
         try:
@@ -999,6 +1081,9 @@ def _run_research_task(
                 return {"status": str(fresh.get("status") or "failed"),
                         "model_call": model_call, "error": str(model_call["error"])}
 
+            # This round now has an explicit dispatch entry: whatever stops
+            # it later, the record says whether THIS round reached a client.
+            _start_round(round_index)
             if round_index > 1:
                 # Governance and context verification re-run on every round
                 # over the current payload — never only once at task start.
@@ -1031,6 +1116,12 @@ def _run_research_task(
             user_prompt = build_user_prompt(task, safe_payload, safe_context, prior_rounds=prior_rounds)
             try:
                 assert_payload_external_safe(user_prompt)
+            except ExternalMinimizationRejected as exc:
+                # Field permission stays whatever the shared governance said
+                # (normally ``approved``); the local gate is the actual stop.
+                return _blocked(str(exc), governance,
+                                stop={"gate": "external_minimization", "decision": "denied",
+                                      "reason": exc.code})
             except ResearchWorkerError as exc:
                 return _blocked(str(exc), governance)
             renewal_failure = _renew_or_fail()
