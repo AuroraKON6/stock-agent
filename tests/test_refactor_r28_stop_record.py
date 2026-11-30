@@ -22,6 +22,7 @@ against itself. The multi-round case proves an earlier dispatched round
 stays in the record when a later round is stopped before dispatch.
 """
 import atexit
+import contextlib
 import copy
 import hashlib
 import json
@@ -37,7 +38,7 @@ from stock_agent.config import project_path, project_path_override
 from stock_agent.evidence_context import verified_evidence_documents
 from stock_agent.evidence_excerpts import create_excerpt, excerpt_selector
 from stock_agent.task_detail import task_detail
-from stock_agent.task_runtime import TaskStore
+from stock_agent.task_runtime import TaskRuntimeError, TaskStore
 from stock_agent.task_supply import build_task_spec
 
 import sys
@@ -159,7 +160,7 @@ class StopRecordTests(unittest.TestCase):
                         rows.append(json.loads(line))
         return rows
 
-    def drive(self, name, spec, outputs):
+    def drive(self, name, spec, outputs, *, renew_failure=False):
         """Lease one task, run the normal worker, then RE-READ it from storage."""
         config = dict(self.config, llm_governance=self._governance())
         calls = []
@@ -191,7 +192,16 @@ class StopRecordTests(unittest.TestCase):
             self.assertEqual(claimed["task_id"], task["task_id"])
             from stock_agent.research_worker import run_research_task
 
-            with patch("stock_agent.pi_runtime._run_process", side_effect=fake_run_process):
+            patches = [patch("stock_agent.pi_runtime._run_process", side_effect=fake_run_process)]
+            if renew_failure:
+                # The pre-dispatch renewal of round 1 fails: no reservation,
+                # no invocation row, no client call and no Pi audit may follow.
+                patches.append(patch.object(
+                    TaskStore, "renew_lease",
+                    side_effect=TaskRuntimeError("synthetic pre-dispatch lease renewal failure")))
+            with contextlib.ExitStack() as stack:
+                for extra in patches:
+                    stack.enter_context(extra)
                 result = run_research_task(store, task["task_id"], worker_id="w-r28-stop",
                                            config=config)
         finally:
@@ -301,6 +311,34 @@ class StopRecordTests(unittest.TestCase):
         self.assertEqual(projected["dispatch"], model_call["dispatch"])
         self.assertIs(projected["called"], False)
         self.assertEqual(projected["error"], model_call["error"])
+
+    def test_pre_dispatch_renewal_failure_persists_not_dispatched(self):
+        # The round passed the minimization gate but its lease renewal failed
+        # before any reservation: the persisted failure record must say this
+        # round was not dispatched, not leave it pending.
+        observed = self.drive("renew-failure", self.spec(), [_output()],
+                              renew_failure=True)
+        stored = observed["stored"]
+        model_call = observed["model_call"]
+        # Existing retry rule preserved: a retryable failure with attempts
+        # left requeues the task for a fresh lease.
+        self.assertEqual(stored["status"], "queued")
+        self.assertEqual(model_call["error"],
+                         "lease renewal failed: synthetic pre-dispatch lease renewal failure")
+        self.assertIs(model_call["called"], False)
+        self.assertNotIn("stop", model_call)
+        self.assertEqual(model_call["dispatch"], {
+            "round": 1, "state": "not_dispatched",
+            "rounds": [{"round": 1, "state": "not_dispatched",
+                        "reserved": False, "attempt_id": ""}]})
+        # Independent counters: nothing was reserved, dispatched, called or audited.
+        self.assertEqual(observed["calls"], [])
+        self.assertEqual(observed["budget_events"], [])
+        self.assertEqual(observed["invocations"], [])
+        self.assertEqual(observed["pi_audits"], [])
+        projected = observed["detail"]["model_call"]
+        self.assertEqual(projected["dispatch"], model_call["dispatch"])
+        self.assertEqual(projected["stop"], {})
 
     # ---- same-version positive: the received text is bound to the ledger ----
 

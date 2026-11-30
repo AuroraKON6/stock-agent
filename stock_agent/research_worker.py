@@ -795,11 +795,11 @@ def _run_research_task(
             store.renew_lease(task_id, worker_id=worker_id, fencing_token=task["fencing_token"], ttl_seconds=ttl_seconds)
             return None
         except TaskRuntimeError as exc:
+            # A pre-dispatch renewal failure must close THIS round's dispatch
+            # entry before the failure record is persisted: nothing was
+            # reserved or dispatched, so it lands as not_dispatched.
             model_call["error"] = "lease renewal failed: {0}".format(exc)
-            fresh = store.fail(task_id, worker_id=worker_id, fencing_token=task["fencing_token"],
-                               error=str(model_call["error"]), retryable=True, model_call=model_call)
-            return {"status": str(fresh.get("status") or "failed"), "model_call": model_call,
-                    "error": str(model_call["error"])}
+            return _fail(str(model_call["error"]), retryable=True)
 
     def _start_round(round_index: int) -> None:
         """Open this round's dispatch entry before any gate can stop it."""
@@ -1074,12 +1074,7 @@ def _run_research_task(
                 # dispatch anything new. The task requeues for a fresh lease.
                 model_call["error"] = "lease heartbeat failed during a model call; no new outbound permitted"
                 model_call["lease_heartbeat"] = dict(heartbeat_state)
-                fresh = store.fail(task_id, worker_id=worker_id,
-                                   fencing_token=task["fencing_token"],
-                                   error=str(model_call["error"]), retryable=True,
-                                   model_call=model_call)
-                return {"status": str(fresh.get("status") or "failed"),
-                        "model_call": model_call, "error": str(model_call["error"])}
+                return _fail(str(model_call["error"]), retryable=True)
 
             # This round now has an explicit dispatch entry: whatever stops
             # it later, the record says whether THIS round reached a client.
