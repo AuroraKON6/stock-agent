@@ -82,6 +82,19 @@ def _output(*, summary="合成最终结论", intents=None):
     return output
 
 
+class _UnhealthyLeaseHeartbeat:
+    """Stand-in for the call-time heartbeat that reports a failed renewal."""
+
+    healthy = False
+    beats = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+
 class StopRecordTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -160,7 +173,7 @@ class StopRecordTests(unittest.TestCase):
                         rows.append(json.loads(line))
         return rows
 
-    def drive(self, name, spec, outputs, *, renew_failure=False):
+    def drive(self, name, spec, outputs, *, renew_failure=False, unhealthy_heartbeat=False):
         """Lease one task, run the normal worker, then RE-READ it from storage."""
         config = dict(self.config, llm_governance=self._governance())
         calls = []
@@ -199,6 +212,11 @@ class StopRecordTests(unittest.TestCase):
                 patches.append(patch.object(
                     TaskStore, "renew_lease",
                     side_effect=TaskRuntimeError("synthetic pre-dispatch lease renewal failure")))
+            if unhealthy_heartbeat:
+                # The call-time heartbeat reports a failed renewal: the next
+                # round must be stopped before dispatch.
+                patches.append(patch("stock_agent.research_worker.lease_heartbeat",
+                                     return_value=_UnhealthyLeaseHeartbeat()))
             with contextlib.ExitStack() as stack:
                 for extra in patches:
                     stack.enter_context(extra)
@@ -339,6 +357,46 @@ class StopRecordTests(unittest.TestCase):
         projected = observed["detail"]["model_call"]
         self.assertEqual(projected["dispatch"], model_call["dispatch"])
         self.assertEqual(projected["stop"], {})
+
+    def test_heartbeat_failure_before_next_round_records_that_round_not_dispatched(self):
+        # Round 1 dispatches and asks for more data; the call-time heartbeat
+        # reports a failed renewal, so round 2 is stopped before dispatch.
+        # The record must keep round 1's dispatch evidence AND name round 2
+        # as not_dispatched instead of leaving the previous round as the
+        # current dispatch state.
+        round1 = _output(summary="第一轮中间结论", intents=[QUOTE_INTENT])
+        observed = self.drive("heartbeat-failure", self.spec(), [round1],
+                              unhealthy_heartbeat=True)
+        stored = observed["stored"]
+        model_call = observed["model_call"]
+        # Existing retry rule preserved: the task requeues for a fresh lease.
+        self.assertEqual(stored["status"], "queued")
+        self.assertEqual(model_call["error"],
+                         "lease heartbeat failed during a model call; no new outbound permitted")
+        dispatch = model_call["dispatch"]
+        self.assertEqual(dispatch["round"], 2)
+        self.assertEqual(dispatch["state"], "not_dispatched")
+        self.assertEqual([entry["round"] for entry in dispatch["rounds"]], [1, 2])
+        self.assertEqual(dispatch["rounds"][0]["state"], "dispatched")
+        self.assertTrue(dispatch["rounds"][0]["attempt_id"])
+        self.assertIs(dispatch["rounds"][0]["reserved"], True)
+        self.assertEqual(dispatch["rounds"][1], {
+            "round": 2, "state": "not_dispatched", "reserved": False, "attempt_id": ""})
+        # Round 1's dispatch, attempt and context evidence is preserved.
+        self.assertEqual(len(model_call["rounds"]), 1)
+        self.assertIs(model_call["rounds"][0]["final"], False)
+        self.assertEqual(model_call["rounds"][0]["attempt_id"],
+                         dispatch["rounds"][0]["attempt_id"])
+        self.assertEqual(len(model_call["context_rounds"]), 1)
+        self.assertEqual(model_call["context_rounds"][0]["attempt_id"],
+                         dispatch["rounds"][0]["attempt_id"])
+        # Counters stay at round 1 only; round 2 reserved/dispatched nothing.
+        self.assertEqual(len(observed["calls"]), 1)
+        self.assertEqual(len(observed["budget_events"]), 1)
+        self.assertEqual(len(observed["invocations"]), 1)
+        self.assertEqual(len(observed["pi_audits"]), 1)
+        projected = observed["detail"]["model_call"]
+        self.assertEqual(projected["dispatch"], dispatch)
 
     # ---- same-version positive: the received text is bound to the ledger ----
 

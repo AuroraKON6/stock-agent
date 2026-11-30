@@ -1068,6 +1068,11 @@ def _run_research_task(
                     "case time limit exceeded after {0:.0f}s (limit {1}s); no further model rounds".format(
                         elapsed, case_time_limit),
                     retryable=False)
+            # This round is now being attempted: open its dispatch entry
+            # BEFORE any gate can stop it, so a heartbeat stop (like a
+            # renewal stop or a governance stop) records THIS round's
+            # not_dispatched state and keeps the earlier rounds' evidence.
+            _start_round(round_index)
             if not heartbeat_state.get("healthy", True):
                 # F04: a heartbeat renewal failed during a previous call. The
                 # in-flight outcome was already recorded; this worker must not
@@ -1076,9 +1081,6 @@ def _run_research_task(
                 model_call["lease_heartbeat"] = dict(heartbeat_state)
                 return _fail(str(model_call["error"]), retryable=True)
 
-            # This round now has an explicit dispatch entry: whatever stops
-            # it later, the record says whether THIS round reached a client.
-            _start_round(round_index)
             if round_index > 1:
                 # Governance and context verification re-run on every round
                 # over the current payload — never only once at task start.
