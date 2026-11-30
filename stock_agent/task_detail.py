@@ -149,6 +149,13 @@ def task_detail(store: Any, task_id: str, *, config: Optional[Dict[str, Any]] = 
             "prompt_version": str(model_call.get("prompt_version") or ""),
             "error": str(model_call.get("error") or ""),
             "governance": model_call.get("governance") if isinstance(model_call.get("governance"), dict) else {},
+            # R28/KONM-164: the actual stop gate, separate from the field
+            # permission above, and the per-round dispatch state (which round
+            # reached a client, which did not). Old records carry neither key;
+            # the projection then reports {} exactly as it does for a missing
+            # governance record, so existing readers are unaffected.
+            "stop": model_call.get("stop") if isinstance(model_call.get("stop"), dict) else {},
+            "dispatch": model_call.get("dispatch") if isinstance(model_call.get("dispatch"), dict) else {},
             # R13/R15: the attempt's frozen fact bundle, summarized for the
             # case view — what delivered, and every exclusion with its
             # reason, so a fact not delivered shows the SAME story here as

@@ -36,6 +36,7 @@ from unittest.mock import patch
 from stock_agent.config import project_path, project_path_override
 from stock_agent.evidence_context import verified_evidence_documents
 from stock_agent.evidence_excerpts import create_excerpt, excerpt_selector
+from stock_agent.task_detail import task_detail
 from stock_agent.task_runtime import TaskStore
 from stock_agent.task_supply import build_task_spec
 
@@ -202,6 +203,9 @@ class StopRecordTests(unittest.TestCase):
             events = reopened.events(task["task_id"])
             invocations = sorted(reopened.invocation_attempts(task["task_id"]),
                                  key=lambda row: row["round_index"])
+            # The normal read-only projection (CLI task-detail / board detail
+            # API) must expose the same three facts from the persisted row.
+            detail = task_detail(reopened, task["task_id"], config=config)
         finally:
             reopened.close()
         audits = self._read_pi_audits()
@@ -240,11 +244,14 @@ class StopRecordTests(unittest.TestCase):
             "round_records": len(rounds),
             "context_round_records": len(contexts),
             "stored_model_call_keys": sorted(model_call.keys()),
+            "detail_model_call": {key: (detail.get("model_call") or {}).get(key)
+                                  for key in ("governance", "stop", "dispatch", "called", "error")},
             "received": received,
         })
         return {
             "result": result,
             "stored": stored,
+            "detail": detail,
             "model_call": stored.get("model_call") or {},
             "calls": calls,
             "budget_events": [event for event in events
@@ -286,6 +293,14 @@ class StopRecordTests(unittest.TestCase):
         encoded = json.dumps(model_call["stop"], ensure_ascii=False)
         for leaked in ("第一行", "第二行", MULTILINE_QUESTION, "\\n", "/Users/", "/private/"):
             self.assertNotIn(leaked, encoded)
+        # The normal read-only projection exposes the same three facts from
+        # the persisted task (CLI task-detail and the board detail API reuse it).
+        projected = observed["detail"]["model_call"]
+        self.assertEqual(projected["governance"], model_call["governance"])
+        self.assertEqual(projected["stop"], model_call["stop"])
+        self.assertEqual(projected["dispatch"], model_call["dispatch"])
+        self.assertIs(projected["called"], False)
+        self.assertEqual(projected["error"], model_call["error"])
 
     # ---- same-version positive: the received text is bound to the ledger ----
 
@@ -321,6 +336,9 @@ class StopRecordTests(unittest.TestCase):
         self.assertEqual(model_call["dispatch"]["state"], "dispatched")
         self.assertEqual(model_call["dispatch"]["rounds"][0]["attempt_id"],
                          invocation["attempt_id"])
+        projected = observed["detail"]["model_call"]
+        self.assertEqual(projected["stop"], {})
+        self.assertEqual(projected["dispatch"], model_call["dispatch"])
 
     # ---- a later round stops: earlier dispatch evidence must survive ----
 
@@ -358,6 +376,12 @@ class StopRecordTests(unittest.TestCase):
         self.assertEqual(len(observed["invocations"]), 1)
         self.assertEqual(observed["invocations"][0]["sent"], "yes")
         self.assertEqual(len(observed["pi_audits"]), 1)
+        projected = observed["detail"]["model_call"]
+        self.assertEqual(projected["stop"], model_call["stop"])
+        self.assertEqual([entry["state"] for entry in projected["dispatch"]["rounds"]],
+                         ["dispatched", "not_dispatched"])
+        self.assertEqual(projected["dispatch"]["rounds"][0]["attempt_id"],
+                         dispatch["rounds"][0]["attempt_id"])
 
     # ---- old records stay readable; the new facts are additive ----
 
@@ -381,6 +405,7 @@ class StopRecordTests(unittest.TestCase):
         reopened = TaskStore(path)
         try:
             stored = reopened.get_task(task["task_id"])
+            detail = task_detail(reopened, task["task_id"])
         finally:
             reopened.close()
         model_call = stored["model_call"]
@@ -390,6 +415,13 @@ class StopRecordTests(unittest.TestCase):
         # A reader that needs the new facts sees them absent — never raises.
         self.assertIsNone(model_call.get("stop"))
         self.assertIsNone(model_call.get("dispatch"))
+        # The normal projection stays readable on the old record: the facts it
+        # always had are unchanged and the new ones degrade to {}.
+        projected = detail["model_call"]
+        self.assertEqual(projected["governance"], legacy["governance"])
+        self.assertEqual(projected["stop"], {})
+        self.assertEqual(projected["dispatch"], {})
+        self.assertIs(projected["called"], False)
 
 
 if __name__ == "__main__":
