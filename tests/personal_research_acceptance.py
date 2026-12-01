@@ -259,7 +259,13 @@ def _real_pdf_case(checks: List[Dict[str, Any]], path: Path) -> Dict[str, Any]:
         ],
         "citations": [
             {"id": "c1", "quote": "A股每股现金红利0.79元（含税）"},
-            {"id": "c2", "quote": "税后每股实际派发现金红利0.711元。对于沪股通投"},
+            {"id": "c2", "quote": (
+                "（4）对于香港联交所投资者（包括企业和个人）投资上海证券交易所"
+                "本公司普通股股票（“沪股通”），其现金红利由本公司通过中国结算"
+                "上海分公司按股票名义持有人账户以人民币派发，扣税根据财政部、"
+                "国家税务总局、证监会《关于沪港股票市场交易互联互通机制试点"
+                "有关税收政策的通知》（财税[2014]81号）执行，按照10%的税率代扣"
+                "所得税，税后每股实际派发现金红利0.711元。")},
             {"id": "c3", "quote": "差异化分红送转： 否"},
         ],
         "metrics": [
@@ -291,12 +297,13 @@ def _real_pdf_case(checks: List[Dict[str, Any]], path: Path) -> Dict[str, Any]:
                    citations["c1"]["verified"] and
                    citations["c1"]["locator"]["number"] == 1,
                    json.dumps(citations["c1"]["locator"], ensure_ascii=False))
+            source_text = citations["c2"]["source_text"] or ""
             _check(checks, "real_pdf_page3_stock_connect",
                    citations["c2"]["verified"] and
                    citations["c2"]["locator"]["number"] == 3 and
-                   "沪股通" in (citations["c2"]["source_text"] or ""),
+                   "香港联交所" in source_text and "沪股通" in source_text,
                    json.dumps({"locator": citations["c2"]["locator"],
-                               "source_text": citations["c2"]["source_text"]},
+                               "source_text": source_text},
                               ensure_ascii=False))
             _check(checks, "real_pdf_metric_from_python",
                    result["metrics"][0]["value"] == 0.79,

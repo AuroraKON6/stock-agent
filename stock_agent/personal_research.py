@@ -70,7 +70,7 @@ from .evidence_parsing import _BLOCK_TAGS, _DROP_CONTENT_TAGS, extract_body
 from .fact_calculators import FactCalculationError, execute_operation
 from .facts_service import FactVerificationError, verify_computed_fact
 from .llm_agent import _read_json_response_with_deadline, _select_api_key
-from .personal_pdf import extract_pdf_text_personal
+from .personal_pdf import _is_wide, extract_pdf_text_personal
 from .task_runtime import TaskStore
 from .task_runtime.store import TaskRuntimeError
 
@@ -622,20 +622,32 @@ def _normalize_quote(quote: Any) -> str:
 
 
 def _normalize_for_match(text: str) -> Tuple[str, List[int]]:
-    """折叠空白为单个空格，返回规范化文本及每个字符在原串中的下标。"""
+    """空白归一：CJK 旁的换行/空格不产生差异，其它空白折叠成一个空格。
+
+    PDF 行拼接会在中文句子中间留下空白；引用是否「逐字一致」不应取决于这种
+    排版空白。返回规范化文本及每个字符在原串中的下标（用于回填原文片段）。
+    """
     chars: List[str] = []
     mapping: List[int] = []
-    previous_space = False
-    for index, char in enumerate(text):
+    index = 0
+    size = len(text)
+    while index < size:
+        char = text[index]
         if char.isspace():
-            if chars and not previous_space:
-                chars.append(" ")
-                mapping.append(index)
-                previous_space = True
+            end = index
+            while end < size and text[end].isspace():
+                end += 1
+            previous = chars[-1] if chars else ""
+            following = text[end] if end < size else ""
+            if previous and following and not (_is_wide(previous) or _is_wide(following)):
+                if chars[-1] != " ":
+                    chars.append(" ")
+                    mapping.append(index)
+            index = end
             continue
         chars.append(char)
         mapping.append(index)
-        previous_space = False
+        index += 1
     normalized = "".join(chars)
     if normalized.endswith(" "):
         remaining = len(normalized) - 1

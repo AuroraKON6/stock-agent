@@ -369,6 +369,14 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertEqual(claimed["task_id"], old["task_id"],
                          "个人版本恢复后不得进入旧队列")
 
+    def test_whitespace_normalization_keeps_numeric_gaps(self):
+        from stock_agent.personal_research import _normalize_for_match
+
+        # 中文换行拼接不产生差异，但数字之间的空白绝不能被抹成另一个金额。
+        self.assertEqual(_normalize_for_match("本\n公司")[0], "本公司")
+        self.assertNotEqual(_normalize_for_match("0 79")[0], "079")
+        self.assertNotEqual(_normalize_for_match("0\t79")[0], "079")
+
     def test_partial_tounicode_text_is_not_certified(self):
         """缺少小数点映射时保留缺口，引用与指标都不能被认证。"""
         from stock_agent.personal_research import _parse_document
