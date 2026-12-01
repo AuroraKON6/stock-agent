@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -316,6 +317,99 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertEqual(result["metrics"][0]["value"], 120.5)
         self.assertEqual(result["metrics"][0]["locator"]["kind"], "pdf_page")
 
+    def test_personal_task_is_created_leased_without_claim_window(self):
+        old = self.make_old_queued_task()
+        claimed = {}
+
+        def probing_client(request):
+            # 模拟旧 worker 在 create_task 之后、个人入口完成之前尝试领取。
+            claimed["task"] = self.store.claim_next("old-worker")
+            return json.dumps(html_payload(), ensure_ascii=False)
+
+        detail = open_case(self.store, config=self.config(probing_client),
+                           symbol="600000", question="首问",
+                           filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        self.assertEqual(detail["versions"][0]["status"], "succeeded")
+        self.assertEqual(claimed["task"]["task_id"], old["task_id"],
+                         "旧 worker 只能领到旧任务，个人任务没有 queued 窗口")
+        personal = self.store.get_task(detail["case_id"])
+        self.assertEqual(personal["role_id"], "personal_research")
+        self.assertEqual(personal["case_id"], detail["case_id"])
+        self.assertEqual(personal["status"], "succeeded")
+
+    def test_recovered_personal_version_never_returns_to_shared_queue(self):
+        old = self.make_old_queued_task()
+        task, _ = self.store.create_task(
+            title="个人中断版本",
+            input_payload={"data_classification": "public",
+                           "personal_research": True,
+                           "research_question": "中断"},
+            role_id="personal_research",
+            lease_owner="personal-research-entry",
+            lease_ttl_seconds=60,
+            self_case_id=True,
+        )
+        self.assertEqual(task["status"], "leased")
+        self.assertEqual(task["worker_id"], "personal-research-entry")
+        self.assertEqual(task["case_id"], task["task_id"])
+        self.assertEqual(task["fencing_token"], 1)
+        self.assertEqual(task["attempt_count"], 1)
+        # 测试专用：把租约改成已过期，触发旧 worker 的恢复流程。
+        self.store._conn.execute(
+            "UPDATE research_tasks SET lease_expires_at = ? WHERE task_id = ?",
+            ("2000-01-01T00:00:00+08:00", task["task_id"]))
+        self.store._conn.commit()
+        recovered = self.store.recover_abandoned()
+        fresh = self.store.get_task(task["task_id"])
+        self.assertEqual(fresh["status"], "failed")
+        self.assertIn("个人入口中断", fresh["last_error"])
+        self.assertIn(fresh["task_id"], [item["task_id"] for item in recovered])
+        claimed = self.store.claim_next("old-worker")
+        self.assertEqual(claimed["task_id"], old["task_id"],
+                         "个人版本恢复后不得进入旧队列")
+
+    def test_partial_tounicode_text_is_not_certified(self):
+        """缺少小数点映射时保留缺口，引用与指标都不能被认证。"""
+        from stock_agent.personal_research import _parse_document
+
+        full = build_cid_pdf(["A股每股现金红利0.79元（含税）"])
+        partial, count = re.subn(
+            rb"(?m)^<[0-9A-F]{4}> <002E>$",
+            lambda match: b" " * len(match.group()), full)
+        self.assertEqual(count, 1, "测试夹具必须包含小数点映射")
+        parsed = _parse_document(partial)
+        self.assertIn("0\ufffd79", parsed["segments"][0]["text"])
+        self.assertEqual(parsed["incomplete_pages"], [1])
+        stub = {
+            "analysis": [{"text": "每股现金红利079元", "citation_ids": ["c1"]}],
+            "counterevidence": [],
+            "citations": [{"id": "c1", "quote": "A股每股现金红利079元"}],
+            "metrics": [{"name": "每股现金红利", "value": 79, "unit": "元",
+                         "citation_id": "c1"}],
+        }
+        detail = open_case(self.store, config=self.config(FakeClient([stub])),
+                           symbol="600900", question="分红金额",
+                           filename="partial.pdf", document=partial)
+        result = detail["versions"][0]["result"]
+        self.assertEqual(result["document"]["incomplete_pages"], [1])
+        self.assertTrue(result["analysis"][0].endswith("【待核实】"))
+        self.assertFalse(result["citations"][0]["verified"])
+        self.assertIsNone(result["metrics"][0]["value"])
+        self.assertFalse(result["metrics"][0]["verified"])
+        # 完整映射的同一夹具仍然可认证。
+        complete = open_case(self.store, config=self.config(FakeClient([{
+            "analysis": [{"text": "每股现金红利0.79元", "citation_ids": ["c1"]}],
+            "counterevidence": [],
+            "citations": [{"id": "c1", "quote": "A股每股现金红利0.79元（含税）"}],
+            "metrics": [{"name": "每股现金红利", "value": 0.79, "unit": "元",
+                         "citation_id": "c1"}],
+        }])), symbol="600900", question="分红金额",
+            filename="complete.pdf", document=full)
+        complete_result = complete["versions"][0]["result"]
+        self.assertTrue(complete_result["citations"][0]["verified"])
+        self.assertEqual(complete_result["metrics"][0]["value"], 0.79)
+
     def test_cid_type0_pdf_is_parsed_with_physical_pages(self):
         cid_pdf = build_cid_pdf([
             "每股现金红利0.79元（含税）",
@@ -444,6 +538,58 @@ class PersonalResearchCaseTests(unittest.TestCase):
         blob = json.dumps(detail, ensure_ascii=False)
         self.assertNotIn(SECRET, blob)
         self.assertNotIn("Bearer", blob)
+
+    def test_wrong_amount_and_audit_polarity_are_marked_pending(self):
+        """结论引用真实片段，但金额/限定语不被该片段支持时必须标「待核实」。"""
+        fixture = """<!doctype html><html><body>
+<p>本期营业收入12亿元。</p>
+<p>数据未经审计。</p>
+<p>公告日期为2026年。</p>
+</body></html>""".encode("utf-8")
+        payload = {
+            "analysis": [
+                {"text": "本期营业收入90亿元", "citation_ids": ["c1"]},
+                {"text": "本期营业收入12亿元", "citation_ids": ["c1"]},
+                {"text": "数据已经审计", "citation_ids": ["c2"]},
+                {"text": "数据未经审计", "citation_ids": ["c2"]},
+                {"text": "净利润为1亿元", "citation_ids": ["c3"]},
+            ],
+            "counterevidence": [
+                {"text": "公告显示已经审计", "citation_ids": ["c2"]},
+                {"text": "数据未经审计，存在不确定性", "citation_ids": ["c2"]},
+            ],
+            "citations": [
+                {"id": "c1", "quote": "本期营业收入12亿元"},
+                {"id": "c2", "quote": "数据未经审计"},
+                {"id": "c3", "quote": "公告日期为2026年"},
+            ],
+            "metrics": [
+                {"name": "净利润", "value": 2026.0, "unit": "亿元",
+                 "citation_id": "c3"},
+                {"name": "营业收入", "value": 12.0, "unit": "亿元",
+                 "citation_id": "c1"},
+            ],
+        }
+        detail = open_case(self.store, config=self.config(FakeClient([payload])),
+                           symbol="600900", question="核对金额与审计状态",
+                           filename="probe.html", document=fixture)
+        result = detail["versions"][0]["result"]
+        self.assertTrue(result["analysis"][0].endswith("【待核实】"),
+                        "90 亿元不在引用原文里，不能背书")
+        self.assertIn("（出处：probe.html 第1段）", result["analysis"][1])
+        self.assertTrue(result["analysis"][2].endswith("【待核实】"),
+                        "「已经审计」与「未经审计」方向相反")
+        self.assertIn("（出处：probe.html 第2段）", result["analysis"][3])
+        self.assertTrue(result["analysis"][4].endswith("【待核实】"),
+                        "日期引用不能支持净利润")
+        self.assertTrue(result["counterevidence"][0].endswith("【待核实】"))
+        self.assertIn("（出处：probe.html 第2段）", result["counterevidence"][1])
+        metrics = {metric["name"]: metric for metric in result["metrics"]}
+        self.assertIsNone(metrics["净利润"]["value"])
+        self.assertEqual(metrics["净利润"]["status"], "待核实")
+        self.assertEqual(metrics["营业收入"]["value"], 12.0)
+        self.assertTrue(metrics["营业收入"]["verified"])
+        self.assertGreater(result["pending_verification_count"], 0)
 
     def test_unverified_quote_and_missing_metric_are_marked(self):
         payload = html_payload(

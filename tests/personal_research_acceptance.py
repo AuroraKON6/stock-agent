@@ -252,14 +252,14 @@ def _real_pdf_case(checks: List[Dict[str, Any]], path: Path) -> Dict[str, Any]:
     payload = {
         "analysis": [
             {"text": "公司每股派发现金红利 0.79 元（含税）", "citation_ids": ["c1"]},
-            {"text": "境外投资者税后每股 0.711 元", "citation_ids": ["c2"]},
+            {"text": "沪股通投资者税后每股 0.711 元", "citation_ids": ["c2"]},
         ],
         "counterevidence": [
             {"text": "差异化分红送转：否", "citation_ids": ["c3"]},
         ],
         "citations": [
             {"id": "c1", "quote": "A股每股现金红利0.79元（含税）"},
-            {"id": "c2", "quote": "税后每股实际派发现金红利为0.711元"},
+            {"id": "c2", "quote": "税后每股实际派发现金红利0.711元。对于沪股通投"},
             {"id": "c3", "quote": "差异化分红送转： 否"},
         ],
         "metrics": [
@@ -291,10 +291,13 @@ def _real_pdf_case(checks: List[Dict[str, Any]], path: Path) -> Dict[str, Any]:
                    citations["c1"]["verified"] and
                    citations["c1"]["locator"]["number"] == 1,
                    json.dumps(citations["c1"]["locator"], ensure_ascii=False))
-            _check(checks, "real_pdf_page3_condition",
+            _check(checks, "real_pdf_page3_stock_connect",
                    citations["c2"]["verified"] and
-                   citations["c2"]["locator"]["number"] == 3,
-                   json.dumps(citations["c2"]["locator"], ensure_ascii=False))
+                   citations["c2"]["locator"]["number"] == 3 and
+                   "沪股通" in (citations["c2"]["source_text"] or ""),
+                   json.dumps({"locator": citations["c2"]["locator"],
+                               "source_text": citations["c2"]["source_text"]},
+                              ensure_ascii=False))
             _check(checks, "real_pdf_metric_from_python",
                    result["metrics"][0]["value"] == 0.79,
                    "每股现金红利={0}".format(result["metrics"][0]["value"]))

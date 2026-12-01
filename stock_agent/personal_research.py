@@ -13,9 +13,10 @@
   ``case_id``，追问通过 ``parent_task_id`` 挂到所选版本，旧版本与原件永不覆盖。
   案件关联写在既有的 ``case_id`` / ``parent_task_id`` 列和 ``input_payload`` 里，
   不新增数据库、不做迁移，旧记录仍可由 ``list_cases`` 读出。
-- 个人任务只按 ``task_id`` 领取（见 ``_lease_specific_task``），**绝不调用**
-  ``TaskStore.claim_next`` —— 后者会领取全库最早的排队任务，个人快手请求
-  不得抢走机构排队工作。
+- 个人任务在 ``TaskStore.create_task`` 的同一事务里以 ``leased`` 状态创建
+  （``role_id=personal_research``），**绝不调用** ``claim_next``；通用队列与
+  租约恢复都不会领取或回填个人版本，因此首问/追问没有 queued 窗口，也不会
+  被旧 worker 抢走。
 - 数值优先由 Python 决定：引用先在解析出的原文段落/物理页中逐字核对，
   指标数值从核对到的原文片段里重新解析（模型给的值只作为待比对声明）；
   可声明的派生指标由 :mod:`stock_agent.fact_calculators` 以 Decimal 重算，
@@ -61,7 +62,6 @@ import urllib.error
 import urllib.request
 import uuid
 from decimal import Decimal, InvalidOperation
-from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -72,7 +72,7 @@ from .facts_service import FactVerificationError, verify_computed_fact
 from .llm_agent import _read_json_response_with_deadline, _select_api_key
 from .personal_pdf import extract_pdf_text_personal
 from .task_runtime import TaskStore
-from .task_runtime.store import STATUS_LEASED, STATUS_QUEUED, TaskRuntimeError
+from .task_runtime.store import TaskRuntimeError
 
 SCHEMA_VERSION = "personal-research-v1"
 PROMPT_VERSION = "personal_research_v1"
@@ -346,7 +346,9 @@ def _parse_document(document: bytes) -> Dict[str, Any]:
             if not text.strip():
                 continue
             number = int(page.get("page") or (len(segments) + 1))
-            segments.append({"kind": "pdf_page", "number": number, "text": text})
+            segments.append({"kind": "pdf_page", "number": number, "text": text,
+                             "text_incomplete": bool(
+                                 page.get("text_incomplete"))})
         if not segments:
             raise PersonalResearchError("PDF 文本层没有可用文字")
         segment_kind = "pdf_page"
@@ -372,7 +374,9 @@ def _parse_document(document: bytes) -> Dict[str, Any]:
         segment_kind = "text_paragraph"
         parser_version = str(parsed.get("parser_version") or "")
     return {"format": fmt, "parser_version": parser_version,
-            "segment_kind": segment_kind, "segments": segments}
+            "segment_kind": segment_kind, "segments": segments,
+            "incomplete_pages": [segment["number"] for segment in segments
+                                 if segment.get("text_incomplete")]}
 
 
 def _segment_label(segment: Dict[str, Any]) -> str:
@@ -420,6 +424,7 @@ def _store_document(store: TaskStore, document: bytes, *, parsed: Dict[str, Any]
         "parser_version": parsed["parser_version"],
         "segment_kind": parsed["segment_kind"],
         "segment_count": len(parsed["segments"]),
+        "incomplete_pages": parsed.get("incomplete_pages") or [],
         "path": str(path),
         "relative_path": "{0}/{1}".format(DOCUMENT_STORE_DIR, sha),
     }
@@ -443,42 +448,6 @@ def _load_document(store: TaskStore, document: Dict[str, Any]) -> bytes:
             return data
     raise PersonalResearchError(
         "原件文件缺失，无法追问：{0}".format(document.get("filename") or "announcement"))
-
-
-# --------------------------------------------------------------------------- #
-# 任务领取：只领取指定 task_id（绝不调用 claim_next 抢全库最早排队任务）
-# --------------------------------------------------------------------------- #
-
-def _lease_specific_task(store: TaskStore, task_id: str, *, worker_id: str,
-                         case_id: str) -> Dict[str, Any]:
-    """只领取刚创建的个人任务。
-
-    ``TaskStore`` 只暴露 ``claim_next``（领取全库最早的 queued 任务）；个人入口
-    必须按指定案件执行，且验收要求预置的旧排队任务不被抢走，所以这里按
-    ``claim_next`` 的同一写事务纪律（BEGIN IMMEDIATE、版本号、fencing token、
-    outbox 事件）单独领取一个 task_id。除此之外不触碰队列顺序。
-    """
-    expires = (datetime.now().astimezone()
-               + timedelta(seconds=LEASE_TTL_SECONDS)).isoformat(timespec="seconds")
-    store._begin()
-    try:
-        row = store._task_row(task_id)
-        if str(row["status"]) != STATUS_QUEUED:
-            raise PersonalResearchError(
-                "个人任务状态不是 queued（当前 {0}），拒绝执行".format(row["status"]))
-        token = int(row["fencing_token"]) + 1
-        store._touch(task_id, case_id=case_id, status=STATUS_LEASED,
-                     worker_id=worker_id, lease_expires_at=expires,
-                     fencing_token=token,
-                     attempt_count=int(row["attempt_count"]) + 1)
-        store._emit(task_id, "task_claimed", actor=worker_id,
-                    payload={"lease_expires_at": expires, "case_id": case_id,
-                             "fencing_token": token, "source": "personal_research"})
-        store._commit()
-    except BaseException:
-        store._rollback()
-        raise
-    return store.get_task(task_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -607,6 +576,8 @@ def _build_user_prompt(*, symbol: str, question: str, parsed: Dict[str, Any],
     truncated = False
     for segment in parsed["segments"]:
         line = "【{0}】{1}".format(_segment_label(segment), segment["text"])
+        if segment.get("text_incomplete"):
+            line += "【本页文本层有未映射字符，引用需谨慎】"
         if used + len(line) > MAX_PROMPT_DOCUMENT_CHARS:
             if not used:
                 # 单段就超过上限：至少给模型一个截断后的开头，而不是空原文。
@@ -811,6 +782,170 @@ def _numbers_in(text: str) -> List[Decimal]:
     return found
 
 
+# 结论/指标必须由引用原文支持的确定性要素：指标名词、金额、单位、限定语。
+# 同组词视为同一指标的不同说法（如 分红/红利/派息），组内任一命中即可。
+_KEYWORD_GROUPS = (
+    ("营业总收入", "营业收入", "营收", "销售额", "收入"),
+    ("归母净利润", "净利润", "利润总额", "利润"),
+    ("毛利率",),
+    ("净利率",),
+    ("每股收益", "每股"),
+    ("现金红利", "股息", "红利", "分红", "派息"),
+    ("现金流",),
+    ("净资产", "总资产", "负债", "资产负债率"),
+    ("研发",),
+    ("营业成本", "成本", "费用"),
+    ("回购",),
+    ("市值",),
+)
+_METRIC_KEYWORDS = tuple(keyword for group in _KEYWORD_GROUPS
+                         for keyword in group)
+_METRIC_KEYWORD_GROUP = {keyword: group for group in _KEYWORD_GROUPS
+                         for keyword in group}
+_QUALIFIER_STEMS = (
+    "审计", "含税", "免税", "预计", "实际", "通过", "同意", "完成",
+    "终止", "取消", "有效", "无效", "减持", "增持", "质押", "冻结",
+    "承诺", "保证",
+)
+_NEGATION_PREFIXES = ("未", "不", "无", "非", "暂不", "尚未", "未经", "免", "否")
+# 英文公告的最小限定语对照（用于同一限定的跨语言核对）。
+_ENGLISH_QUALIFIERS = {
+    "审计": (("audited", "positive"), ("unaudited", "negative"),
+             ("not audited", "negative")),
+    "含税": (("including tax", "positive"), ("tax included", "positive"),
+             ("excluding tax", "negative"), ("tax excluded", "negative")),
+    "预计": (("preliminary", "positive"), ("expected", "positive"),
+             ("estimated", "positive")),
+    "实际": (("actual", "positive"),),
+}
+_UNIT_TOKENS = ("亿元", "万元", "千元", "百万元", "元/股", "港元", "美元",
+                "欧元", "%", "％", "元")
+
+
+def _keyword_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]:
+    """结论提到的每个指标名词（按同义词组）都必须出现在引用原文里。"""
+    keywords = [keyword for keyword in _METRIC_KEYWORDS if keyword in text]
+    if not keywords:
+        return True, ""
+    checked = set()
+    for keyword in keywords:
+        group = _METRIC_KEYWORD_GROUP.get(keyword, (keyword,))
+        if group in checked:
+            continue
+        checked.add(group)
+        if not any(member in evidence
+                   for member in group
+                   for evidence in evidence_texts):
+            return False, "结论中的「{0}」未在引用原文中出现".format(keyword)
+    return True, ""
+
+
+def _numbers_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]:
+    """结论里的每个数值都必须能在引用原文中找到（按 Decimal 比较）。"""
+    numbers = _numbers_in(text)
+    if not numbers:
+        return True, ""
+    evidence_numbers = set()
+    for evidence in evidence_texts:
+        evidence_numbers.update(_numbers_in(evidence))
+    missing = [number for number in numbers if number not in evidence_numbers]
+    if missing:
+        return False, "结论中的数值 {0} 未在引用原文中出现".format(
+            ", ".join(str(number) for number in missing))
+    return True, ""
+
+
+def _units_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]:
+    """结论里的金额/百分比单位必须与引用原文一致。"""
+    units = [unit for unit in _UNIT_TOKENS if unit in text]
+    for unit in units:
+        if not any(unit in evidence for evidence in evidence_texts):
+            return False, "结论中的单位「{0}」未在引用原文中出现".format(unit)
+    return True, ""
+
+
+def _qualifier_polarities(text: str, stem: str) -> set:
+    polarities = set()
+    for match in re.finditer(re.escape(stem), text):
+        prefix = text[max(0, match.start() - 4):match.start()]
+        negative = any(marker in prefix for marker in _NEGATION_PREFIXES)
+        polarities.add("negative" if negative else "positive")
+    for term, polarity in _ENGLISH_QUALIFIERS.get(stem, ()):
+        if re.search(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])",
+                     text.lower()):
+            polarities.add(polarity)
+    return polarities
+
+
+def _qualifier_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]:
+    """审计/含税/预计等限定语必须同时出现在原文，且否定/肯定方向一致。"""
+    for stem in _QUALIFIER_STEMS:
+        if stem not in text:
+            continue
+        claim_polarities = _qualifier_polarities(text, stem)
+        evidence_polarities = set()
+        for evidence in evidence_texts:
+            evidence_polarities |= _qualifier_polarities(evidence, stem)
+        if not evidence_polarities:
+            return False, "结论中的「{0}」未在引用原文中出现".format(stem)
+        if claim_polarities - evidence_polarities:
+            return False, "结论对「{0}」的表述与引用原文的否定/肯定方向不一致".format(
+                stem)
+    return True, ""
+
+
+def _claim_supported(text: str, evidence_texts: List[str]) -> Tuple[bool, str]:
+    for check in (_keyword_support, _numbers_support, _units_support,
+                  _qualifier_support):
+        ok, reason = check(text, evidence_texts)
+        if not ok:
+            return False, reason
+    return True, ""
+
+
+def _metric_anchor(source_text: str, name: str) -> Optional[int]:
+    """指标名在引用原文中的位置；找不到就是证据不足，不做模糊猜测。"""
+    positions: List[int] = []
+    for group in _KEYWORD_GROUPS:
+        if not any(member in name for member in group):
+            continue
+        for member in group:
+            if member in source_text:
+                positions.append(source_text.find(member))
+    if name and name in source_text:
+        positions.append(source_text.find(name))
+    if re.search(r"[A-Za-z]", name):
+        match = re.search(re.escape(name), source_text, re.IGNORECASE)
+        if match:
+            positions.append(match.start())
+    return min(positions) if positions else None
+
+
+def _anchor_number(source_text: str, anchor: int) -> Optional[Decimal]:
+    """取指标名之后最近的数值；其后无数值时取之前最近的数值。"""
+    numbers: List[Tuple[int, Decimal]] = []
+    for match in _NUMBER_RE.finditer(source_text):
+        try:
+            numbers.append((match.start(),
+                            Decimal(match.group(0).replace(",", ""))))
+        except InvalidOperation:
+            continue
+    after = [value for position, value in numbers if position >= anchor]
+    if after:
+        return after[0]
+    before = [value for position, value in numbers if position < anchor]
+    return before[-1] if before else None
+
+
+def _metric_unit_supported(unit: Optional[str], source_text: str) -> bool:
+    if not unit:
+        return True
+    if unit in source_text:
+        return True
+    parts = [part for part in re.split(r"[/每]", unit) if part]
+    return bool(parts) and all(part in source_text for part in parts)
+
+
 def _verify_citations(raw_citations: List[Dict[str, Any]],
                       parsed: Dict[str, Any], filename: str) -> List[Dict[str, Any]]:
     verified: List[Dict[str, Any]] = []
@@ -826,11 +961,21 @@ def _verify_citations(raw_citations: List[Dict[str, Any]],
             })
             continue
         segment = located["segment"]
+        locator = {"kind": segment["kind"], "number": segment["number"],
+                   "label": _segment_label(segment)}
+        if segment.get("text_incomplete"):
+            verified.append({
+                "id": citation["id"], "quote": quote, "document": filename,
+                "verified": False, "status": "待核实",
+                "locator": {**locator, "incomplete": True},
+                "source_text": located["source_text"],
+                "note": "引用所在页文本层含未映射字符，无法确认引文完整，不予认证",
+            })
+            continue
         verified.append({
             "id": citation["id"], "quote": quote, "document": filename,
             "verified": True, "status": "已核对",
-            "locator": {"kind": segment["kind"], "number": segment["number"],
-                        "label": _segment_label(segment)},
+            "locator": locator,
             "source_text": located["source_text"],
             "char_start": located["start"], "char_end": located["end"],
         })
@@ -844,7 +989,14 @@ def _attach_citations(items: List[Dict[str, Any]],
         good = [citations_by_id[citation_id] for citation_id in item["citation_ids"]
                 if citation_id in citations_by_id
                 and citations_by_id[citation_id]["verified"]]
+        note = ""
         if good:
+            supported, note = _claim_supported(
+                item["text"], [citation["source_text"] for citation in good])
+        else:
+            supported = False
+            note = "没有可回查的原文引用"
+        if supported:
             grouped: Dict[str, List[str]] = {}
             for citation in good:
                 grouped.setdefault(citation["document"], []).append(
@@ -857,9 +1009,11 @@ def _attach_citations(items: List[Dict[str, Any]],
         else:
             text = "{0}【待核实】".format(item["text"])
             status = "待核实"
-            citation_ids = list(item["citation_ids"])
+            citation_ids = [citation["id"] for citation in good] or list(
+                item["citation_ids"])
         resolved.append({"text": text, "status": status,
-                         "citation_ids": citation_ids})
+                         "citation_ids": citation_ids,
+                         **({"note": note} if note else {})})
     return resolved
 
 
@@ -868,7 +1022,7 @@ def _verified_metric_source(metric: Dict[str, Any], parsed: Dict[str, Any],
     """确定指标的原文依据：优先自有 quote，其次引用的已核对 citation。"""
     if metric.get("quote"):
         located = _locate_quote(metric["quote"], parsed)
-        if located is not None:
+        if located is not None and not located["segment"].get("text_incomplete"):
             segment = located["segment"]
             return {"source_text": located["source_text"],
                     "locator": {"kind": segment["kind"], "number": segment["number"],
@@ -892,28 +1046,30 @@ def _stated_metric(metric: Dict[str, Any], parsed: Dict[str, Any],
     if source is None:
         return {**base, "value": None, "verified": False, "status": "待核实",
                 "note": "没有可在原文中核对的引用，数值保持 null"}
-    numbers = _numbers_in(source["source_text"])
-    claimed = _claim_decimal(metric.get("claimed_value"))
-    chosen: Optional[Decimal] = None
-    if claimed is not None and claimed in numbers:
-        chosen = claimed
-    elif len(numbers) == 1:
-        chosen = numbers[0]
-    note = ""
-    if chosen is None:
-        if not numbers:
-            note = "引用片段中没有可确证的数值"
-        else:
-            note = "引用片段含多个数值且无法确定模型所指，数值保持 null"
+    source_text = source["source_text"]
+    anchor = _metric_anchor(source_text, metric["name"])
+    if anchor is None:
         return {**base, "value": None, "verified": False, "status": "待核实",
-                "source_quote": source["source_text"],
-                "locator": source["locator"], "note": note}
-    if claimed is not None and claimed != chosen:
+                "source_quote": source_text, "locator": source["locator"],
+                "note": "指标名未在引用原文中出现，不能把该引用当作它的证据"}
+    nearest = _anchor_number(source_text, anchor)
+    if nearest is None:
+        return {**base, "value": None, "verified": False, "status": "待核实",
+                "source_quote": source_text, "locator": source["locator"],
+                "note": "引用中没有与该指标对应的数值"}
+    claimed = _claim_decimal(metric.get("claimed_value"))
+    if not _metric_unit_supported(metric.get("unit"), source_text):
+        return {**base, "value": None, "verified": False, "status": "待核实",
+                "source_quote": source_text, "locator": source["locator"],
+                "note": "单位未在引用原文中出现，数值保持 null"}
+    value = claimed if claimed is not None and claimed == nearest else nearest
+    note = ""
+    if claimed is not None and claimed != nearest:
         note = "模型声明值与原文数值不一致，采用原文解析值"
-    if metric.get("unit") and source["source_text"].find(str(metric["unit"])) == -1:
-        note = (note + "；" if note else "") + "单位未在引用片段中出现"
-    return {**base, "value": float(chosen), "verified": True, "status": "已核对",
-            "source_quote": source["source_text"], "locator": source["locator"],
+    elif claimed is None:
+        note = "原文中该指标名后的最近数值"
+    return {**base, "value": float(value), "verified": True, "status": "已核对",
+            "source_quote": source_text, "locator": source["locator"],
             **({"note": note} if note else {})}
 
 
@@ -1069,12 +1225,11 @@ def _run_version(store: TaskStore, config: Dict[str, Any], *, task: Dict[str, An
     options = _personal_options(config)
     llm = _llm_settings(config)
     task_id = task["task_id"]
-    leased = _lease_specific_task(store, task_id, worker_id=PERSONAL_WORKER_ID,
-                                  case_id=case_id)
-    fencing_token = int(leased["fencing_token"])
+    # create_task 已把任务建为 leased；这里只在同一租约内推进到 running。
+    fencing_token = int(task["fencing_token"])
     store.mark_running(task_id, worker_id=PERSONAL_WORKER_ID,
                        fencing_token=fencing_token,
-                       expected_version=int(leased["version"]))
+                       expected_version=int(task["version"]))
     model_call: Dict[str, Any] = {
         "mode": "live",
         "vendor": "openai-compatible",
@@ -1145,8 +1300,13 @@ def _run_version(store: TaskStore, config: Dict[str, Any], *, task: Dict[str, An
 
 
 def _create_task(store: TaskStore, *, title: str, payload: Dict[str, Any],
-                 parent_task_id: str = "", case_id: str = "") -> Dict[str, Any]:
-    """每次提问都创建独立版本（不依赖内容去重，重复提问也是新版本）。"""
+                 parent_task_id: str = "", case_id: str = "",
+                 self_case_id: bool = False) -> Dict[str, Any]:
+    """每次提问都创建独立版本，并在同一 INSERT 事务里直接领取。
+
+    ``lease_owner`` 让 store 建任务时就是 leased（role_id=personal_research），
+    不存在 queued 窗口；通用 ``claim_next`` 与租约恢复都不会碰这类任务。
+    """
     task, _duplicate = store.create_task(
         title=title[:120],
         input_payload=payload,
@@ -1158,7 +1318,15 @@ def _create_task(store: TaskStore, *, title: str, payload: Dict[str, Any],
         prompt_version=PROMPT_VERSION,
         execution_mode="live",
         actor="personal-research",
+        lease_owner=PERSONAL_WORKER_ID,
+        lease_ttl_seconds=LEASE_TTL_SECONDS,
+        self_case_id=self_case_id,
     )
+    if (str(task.get("status")) != "leased"
+            or str(task.get("worker_id")) != PERSONAL_WORKER_ID):
+        raise PersonalResearchError(
+            "个人任务未按预期原子领取（status={0}），拒绝执行".format(
+                task.get("status")))
     return task
 
 
@@ -1248,8 +1416,8 @@ def open_case(store: TaskStore, *, config: Optional[Dict[str, Any]] = None,
         "version_seq": 1,
     }
     task = _create_task(store, title="个人研究 {0}：{1}".format(symbol, question),
-                        payload=payload)
-    # 首问的 task_id 就是稳定 case_id；领取时把它绑定到 case_id 列。
+                        payload=payload, self_case_id=True)
+    # 首问的 task_id 就是稳定 case_id，由 create_task 在同一事务里写入 case_id 列。
     return _run_version(store, config or {}, task=task, case_id=task["task_id"],
                         symbol=symbol, question=question, document=document_meta,
                         parsed=parsed, prior=None)

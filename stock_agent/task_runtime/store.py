@@ -37,6 +37,10 @@ STATUS_AWAITING_HUMAN = "awaiting_human"
 STATUS_CANCELLED = "cancelled"
 STATUS_EXPIRED = "expired"
 
+# 个人研究入口专用角色：这类任务只由个人入口按 task_id 原子创建并领取，
+# 通用 claim_next / 租约恢复永远不把它们放回共享机构队列。
+PERSONAL_ROLE_ID = "personal_research"
+
 TERMINAL_STATUSES = {STATUS_SUCCEEDED, STATUS_FAILED, STATUS_BLOCKED, STATUS_CANCELLED, STATUS_EXPIRED}
 
 ALLOWED_TRANSITIONS: Dict[str, set] = {
@@ -385,8 +389,19 @@ class TaskStore:
         actor: str = "operator",
         consume_event: Optional[Dict[str, Any]] = None,
         platform_run: Optional[Dict[str, Any]] = None,
+        lease_owner: str = "",
+        lease_ttl_seconds: int = 120,
+        self_case_id: bool = False,
     ) -> Tuple[Dict[str, Any], str]:
         """Create (or deduplicate) a task; optionally record its event consumption atomically.
+
+        ``lease_owner`` creates the row ALREADY leased (worker/fencing token/
+        attempt/expiry set) inside the same INSERT transaction, so a personal
+        entry has no queued window an institutional worker could claim.
+        ``self_case_id`` stores the generated task_id as the row's case_id
+        (the first personal version is its own case). ``PERSONAL_ROLE_ID``
+        rows are never returned by ``claim_next`` and are failed rather than
+        requeued on lease recovery.
 
         ``consume_event`` = {event_key, purpose, base_key, signal_id} is written
         in the SAME transaction as the task row, closing the crash window where
@@ -571,16 +586,35 @@ class TaskStore:
                     self._rollback()
                 return self._decode(existing), "DUPLICATE"
             task_id = _new_id("task")
+            # 个人入口用 lease_owner 在同一个 INSERT 事务里直接建成 leased：
+            # 任务从不存在 queued 窗口，通用 claim_next 无从抢走首问/追问。
+            lease_expires_at = ""
+            status = STATUS_QUEUED
+            fencing_token = 0
+            attempt_count = 0
+            if lease_owner:
+                lease_expires_at = (
+                    datetime.now().astimezone()
+                    + timedelta(seconds=max(5, int(lease_ttl_seconds)))
+                ).isoformat(timespec="seconds")
+                status = STATUS_LEASED
+                fencing_token = 1
+                attempt_count = 1
+            stored_case_id = task_id if self_case_id else case_id
             self._conn.execute(
                 """INSERT INTO research_tasks
                    (task_id, parent_task_id, case_id, role_id, title, input_version, input_payload,
                     idempotency_key, business_intent_id,
-                    prompt_version, model_config_hash, max_attempts, execution_mode, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (task_id, parent_task_id, case_id, role_id, title, input_version,
+                    prompt_version, model_config_hash, max_attempts, execution_mode,
+                    status, worker_id, lease_expires_at, fencing_token, attempt_count,
+                    created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (task_id, parent_task_id, stored_case_id, role_id, title, input_version,
                  json.dumps(input_payload, ensure_ascii=False, default=str), idempotency_key,
                  business_intent_id,
-                 prompt_version, model_config_hash, max(1, int(max_attempts)), execution_mode, created, created),
+                 prompt_version, model_config_hash, max(1, int(max_attempts)), execution_mode,
+                 status, lease_owner, lease_expires_at, fencing_token, attempt_count,
+                 created, created),
             )
             self._write_input_snapshot(task_id, input_version, input_payload,
                                        created_by=actor, reason="created", created_at=created)
@@ -593,8 +627,15 @@ class TaskStore:
                      consumption["signal_id"], task_id, created),
                 )
             self._emit(task_id, "task_created", actor=actor,
-                       payload={"title": title, "case_id": case_id, "execution_mode": execution_mode,
-                                "input_version": input_version, "business_intent_id": business_intent_id})
+                       payload={"title": title, "case_id": stored_case_id,
+                                "execution_mode": execution_mode,
+                                "input_version": input_version,
+                                "business_intent_id": business_intent_id})
+            if lease_owner:
+                self._emit(task_id, "task_claimed", actor=lease_owner,
+                           payload={"lease_expires_at": lease_expires_at,
+                                    "fencing_token": fencing_token,
+                                    "source": "create_task_lease"})
             self._commit()
         except BaseException:
             self._rollback()
@@ -855,7 +896,8 @@ class TaskStore:
         self._begin()
         try:
             row = self._conn.execute(
-                "SELECT * FROM research_tasks WHERE status = ? ORDER BY created_at LIMIT 1", (STATUS_QUEUED,)
+                "SELECT * FROM research_tasks WHERE status = ? AND role_id <> ? "
+                "ORDER BY created_at LIMIT 1", (STATUS_QUEUED, PERSONAL_ROLE_ID)
             ).fetchone()
             if exclude_role_bound and row is not None and self._row_is_role_bound(row):
                 # R17/A76: the Python full chain must never advance a task
@@ -863,8 +905,9 @@ class TaskStore:
                 # alone. Scan past them; their cancellation/recovery is not
                 # skipped, just not triggered from the full-chain claim path.
                 rows = self._conn.execute(
-                    "SELECT * FROM research_tasks WHERE status = ? ORDER BY created_at",
-                    (STATUS_QUEUED,)).fetchall()
+                    "SELECT * FROM research_tasks WHERE status = ? AND role_id <> ? "
+                    "ORDER BY created_at",
+                    (STATUS_QUEUED, PERSONAL_ROLE_ID)).fetchall()
                 row = next((r for r in rows if not self._row_is_role_bound(r)), None)
             if row is None or row["cancel_requested"]:
                 self._rollback()
@@ -1267,6 +1310,17 @@ class TaskStore:
                     self._touch(task_id, status=STATUS_CANCELLED, worker_id="", lease_expires_at="",
                                 last_error="cancelled during abandoned-lease recovery")
                     self._emit(task_id, "task_recovered", payload={"action": "cancelled", "expired_at": fresh_expires})
+                    self._commit()
+                    recovered.append(self.get_task(task_id))
+                    continue
+                if str(fresh["role_id"] or "") == PERSONAL_ROLE_ID:
+                    # 个人版本只属于个人入口：中断后直接失败留痕，绝不回填到
+                    # 共享队列，避免旧 worker 领取并执行个人案件。
+                    self._touch(task_id, status=STATUS_FAILED, worker_id="",
+                                lease_expires_at="",
+                                last_error="个人入口中断；个人版本不进入共享机构队列")
+                    self._emit(task_id, "task_recovered", payload={
+                        "action": "failed_personal", "expired_at": fresh_expires})
                     self._commit()
                     recovered.append(self.get_task(task_id))
                     continue

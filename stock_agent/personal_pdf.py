@@ -389,10 +389,13 @@ def _decode_text(raw: bytes, font: Optional[Dict[str, Any]],
             chunk = mapping.get(raw[index:index + width])
             if chunk is None:
                 notes["unmapped_cids"] = notes.get("unmapped_cids", 0) + 1
+                # 保留缺口：不能把缺失字符悄悄粘成别的数字/词。
+                chunks.append("\ufffd")
                 continue
             chunks.append(chunk)
         if len(raw) % width:
             notes["truncated_codes"] = notes.get("truncated_codes", 0) + 1
+            chunks.append("\ufffd")
         return "".join(chunks)
     if font and font.get("cmap"):
         chunks = []
@@ -683,6 +686,8 @@ def extract_pdf_text_personal(data: bytes) -> Dict[str, Any]:
             rows = _assemble_rows(items)
             text = "\n".join(row["text"] for row in rows)
             total_unmapped += notes.get("unmapped_cids", 0)
+            page_incomplete = bool(notes.get("unmapped_cids")
+                                   or notes.get("truncated_codes"))
             pages.append({
                 "page": number,
                 "text": text,
@@ -690,6 +695,7 @@ def extract_pdf_text_personal(data: bytes) -> Dict[str, Any]:
                 "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
                 "row_count": len(rows),
                 "table_like": _pdf_table_like(rows),
+                "text_incomplete": page_incomplete,
             })
     except _Refusal as refusal:
         return {**base, "status": refusal.status, "reason": refusal.reason}
@@ -701,6 +707,7 @@ def extract_pdf_text_personal(data: bytes) -> Dict[str, Any]:
         return {**base, "status": "unsupported_pdf_feature",
                 "reason": "text layer present but no encodable text was found "
                           "(CID fonts without ToUnicode); refusing to guess"}
+    incomplete_pages = [page["page"] for page in pages if page["text_incomplete"]]
     return {
         **base,
         "status": "ok",
@@ -708,7 +715,9 @@ def extract_pdf_text_personal(data: bytes) -> Dict[str, Any]:
         "char_count": sum(page["char_count"] for page in pages),
         "page_count": len(pages),
         "pages": pages,
+        "incomplete_pages": incomplete_pages,
         "notes": {"encoding": "tounicode-cmap",
                   "page_order": page_order,
-                  **({"unmapped_cids": total_unmapped} if total_unmapped else {})},
+                  **({"unmapped_cids": total_unmapped} if total_unmapped else {}),
+                  **({"incomplete_pages": incomplete_pages} if incomplete_pages else {})},
     }
