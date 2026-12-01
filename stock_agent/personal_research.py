@@ -953,6 +953,8 @@ def _qualifier_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]
 
 def _claim_supported(text: str,
                      evidence: List[Dict[str, str]]) -> Tuple[bool, str]:
+    if _predicate_negated(text):
+        return False, "结论的数值说明含否定/排除语素，无法确认其成立"
     # 适用范围条件（可能来自上一页/前一小节）也是引文证据的一部分：
     # 结论里的期限数字（如 1 个月、1 年）由它支撑。
     evidence_texts = ["{0} {1}".format(item["text"], item.get("condition") or "")
@@ -1123,6 +1125,26 @@ def _condition_fragment(text: str, baseline: str) -> Optional[str]:
 
 def _condition_exact_match(text: str, baseline: str) -> bool:
     return _condition_fragment(text, baseline) is not None
+
+
+_PREDICATE_NEGATION_MORPHEMES = ("不", "未", "无", "非", "勿", "别")
+
+
+def _predicate_negated(text: str, *, require_number: bool = True) -> bool:
+    """谓词/数值所在分句出现否定或排除语素时，fail-closed 拒绝认证。
+
+    只做「语素在分句里是否出现」的范围判断，不枚举具体短语；含数字的
+    主张按数值分句检查，指标名按整名检查。非常/不断/非经常性损益等
+    非否定用法会偏保守，按证据不足处理。
+    """
+    for clause in re.split(r"[，。；\n！？、：:]", str(text)):
+        if require_number and _NUMBER_RE.search(clause) is None:
+            continue
+        normalized = re.sub(r"\s+", "", clause)
+        if any(morpheme in normalized
+               for morpheme in _PREDICATE_NEGATION_MORPHEMES):
+            return True
+    return False
 
 
 def _trailing_condition_of(prefix: str) -> str:
@@ -1330,6 +1352,8 @@ def _metric_fact_candidates(metric: Dict[str, Any],
               if any(member in name for member in group)]
     candidates: List[Dict[str, Any]] = []
     metric_text = name + " " + str(metric.get("period") or "")
+    if _predicate_negated(metric_text, require_number=False):
+        return []
     for fact in facts:
         fact_subject = str(fact.get("subject") or "")
         if fact_subject == "unknown":

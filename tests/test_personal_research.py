@@ -425,6 +425,17 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertEqual(claimed["task_id"], old["task_id"],
                          "个人版本恢复后不得进入旧队列")
 
+    def test_predicate_negation_scan_blocks_numeric_claims(self):
+        from stock_agent.personal_research import _predicate_negated
+
+        for text in ("实际税负并非10%", "实际税负不是10%", "无需按10%缴税",
+                     "不适用该10%税率", "未达到10%", "10%的税率不适用"):
+            self.assertTrue(_predicate_negated(text), text)
+        self.assertFalse(_predicate_negated("实际税负为10%"))
+        self.assertFalse(_predicate_negated("本次每股0.79元，全年每股1.00元"))
+        # 无数值的定性结论（如「数据未经审计」）不由数值谓词扫描处理。
+        self.assertFalse(_predicate_negated("数据未经审计"))
+
     def test_condition_exact_match_is_structural(self):
         from stock_agent.personal_research import _condition_exact_match
 
@@ -950,6 +961,55 @@ class PersonalResearchCaseTests(unittest.TestCase):
         for metric in condition_result["metrics"][1:]:
             self.assertIsNone(metric["value"], metric)
             self.assertFalse(metric["verified"], metric)
+        # 谓词层否定：条件前缀精确但谓语否定/排除时不得认证。
+        predicate_negative = ("持股期限在1个月以上至1年（含1年）的境内个人"
+                              "投资者不适用该10%税率")
+        predicate_positive = ("持股期限在1个月以上至1年（含1年）的境内个人"
+                              "投资者实际税负")
+        predicate_variants = [
+            predicate_negative,
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者实际税负并非10%",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者实际税负不是10%",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者无需按10%缴税",
+        ]
+        predicate_payload = {
+            "analysis": [
+                {"text": predicate_negative, "citation_ids": ["scope"]},
+                {"text": predicate_positive + "为10%",
+                 "citation_ids": ["scope"]},
+            ],
+            "counterevidence": [
+                {"text": predicate_negative, "citation_ids": ["scope"]},
+            ],
+            "citations": [{"id": "scope", "quote": "实际税负为10%"}],
+            "metrics": [
+                {"name": predicate_variants[0], "value": 10, "unit": "%",
+                 "citation_id": "scope"},
+                {"name": predicate_variants[1], "value": 10, "unit": "%",
+                 "quote": "实际税负为10%"},
+                {"name": predicate_variants[2], "value": 10, "unit": "%",
+                 "quote": "实际税负为10%"},
+                {"name": predicate_variants[3], "value": 10, "unit": "%",
+                 "quote": "实际税负为10%"},
+                {"name": predicate_positive, "value": 10, "unit": "%",
+                 "citation_id": "scope"},
+            ],
+        }
+        predicate_case = open_case(
+            self.store, config=self.config(FakeClient([predicate_payload])),
+            symbol="600900", question="谓词否定",
+            filename="600900-2026-027-predicate.PDF", document=data)
+        predicate_result = predicate_case["versions"][0]["result"]
+        self.assertTrue(predicate_result["analysis"][0].endswith("【待核实】"))
+        self.assertTrue(predicate_result["analysis"][1].endswith(
+            "（出处：600900-2026-027-predicate.PDF 第3页）"))
+        self.assertTrue(predicate_result["counterevidence"][0].endswith(
+            "【待核实】"))
+        for metric in predicate_result["metrics"][:4]:
+            self.assertIsNone(metric["value"], metric)
+            self.assertFalse(metric["verified"], metric)
+        self.assertEqual(predicate_result["metrics"][4]["value"], 10.0)
+        self.assertTrue(predicate_result["metrics"][4]["verified"])
         # 扫描页隔断第 2→3 页续段时，适用范围不再可靠：保留物理页与提示，
         # 但引用按证据不足处理。
         if _pypdf_available():
