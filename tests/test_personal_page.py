@@ -477,6 +477,55 @@ class PersonalCaseHttpTests(PersonalPageTestBase):
         self.assertEqual(status, 413)
         self.assertEqual(payload["error"]["code"], "file_validation")
 
+    def test_read_is_capped_when_file_grows_after_stat(self):
+        from unittest.mock import patch
+
+        self.server.board_config = {
+            **self.server.board_config,
+            "personal_page": {"enabled": True, "max_upload_bytes": 512},
+        }
+        status, _headers, created = self._create()
+        self.assertEqual(status, 200)
+        case_id = created["case"]["case_id"]
+        stored = next(self.documents_dir.iterdir()).resolve()
+        self.assertLess(stored.stat().st_size, 512)
+        original_open = Path.open
+        reads = []
+
+        class TracedHandle:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                self.handle.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.handle.__exit__(*args)
+
+            def read(self, size=-1):
+                data = self.handle.read(size)
+                reads.append((size, len(data)))
+                return data
+
+        def tracked_open(path, mode="r", *args, **kwargs):
+            if path == stored and mode == "rb":
+                # Grow after the handler's stat check passed.
+                with original_open(path, "wb") as handle:
+                    handle.write(b"a" * 1536)
+                return TracedHandle(original_open(path, "rb"))
+            return original_open(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", tracked_open):
+            status, _headers, payload = self._json(
+                "GET", "/api/v1/personal/cases/{0}/document".format(case_id)
+            )
+        self.assertEqual(status, 413)
+        self.assertEqual(payload["error"]["code"], "file_validation")
+        self.assertTrue(reads)
+        self.assertTrue(all(size <= 513 and count <= 513 for size, count in reads),
+                        reads)
+
     def test_tampered_original_is_rejected(self):
         status, _headers, created = self._create()
         self.assertEqual(status, 200)
