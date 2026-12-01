@@ -636,6 +636,37 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertEqual(citations["c1"]["locator"]["number"], 1)
         self.assertEqual(citations["c2"]["locator"]["number"], 3)
         self.assertTrue(citations["c3"]["verified"])
+        # 同页多笔金额：给足本段原文时，本次/全年/总额都能按口径核对。
+        page1 = parsed["segments"][0]["text"]
+        positive_payload = {
+            "analysis": [{"text": "本次每股0.79元，全年每股1.00元，"
+                                  "本次现金红利总额19,329,891,995.64元。",
+                          "citation_ids": ["c1"]}],
+            "counterevidence": [],
+            "citations": [{"id": "c1", "quote": page1}],
+            "metrics": [
+                {"name": "本次每股派发金额", "value": 0.79, "unit": "元",
+                 "citation_id": "c1"},
+                {"name": "2025年全年每股累计金额", "value": 1.00, "unit": "元",
+                 "citation_id": "c1"},
+                {"name": "本次现金红利总额", "value": 19329891995.64,
+                 "unit": "元", "citation_id": "c1"},
+            ],
+        }
+        positive = open_case(
+            self.store, config=self.config(FakeClient([positive_payload])),
+            symbol="600900", question="本次、全年与总额",
+            filename="600900-2026-027-full.PDF", document=data)
+        positive_result = positive["versions"][0]["result"]
+        self.assertIn("（出处：600900-2026-027-full.PDF 第1页）",
+                      positive_result["analysis"][0])
+        positive_metrics = {metric["name"]: metric
+                            for metric in positive_result["metrics"]}
+        self.assertEqual(positive_metrics["2025年全年每股累计金额"]["value"], 1.0)
+        self.assertTrue(positive_metrics["2025年全年每股累计金额"]["verified"])
+        self.assertEqual(positive_metrics["本次现金红利总额"]["value"],
+                         19329891995.64)
+        self.assertTrue(positive_metrics["本次现金红利总额"]["verified"])
 
     def test_quota_rejects_second_call_and_client_is_called_once(self):
         client = FakeClient([html_payload()])
