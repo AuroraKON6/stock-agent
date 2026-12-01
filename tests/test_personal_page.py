@@ -176,6 +176,48 @@ class PersonalModeRoutingTests(PersonalPageTestBase):
         self.assertEqual(status, 200)
         self.assertEqual(health.get("board_version"), "1.0")
 
+    def test_personal_paths_skip_origin_check_but_classic_routes_keep_it(self):
+        body = _multipart(
+            {"symbol": "600519", "question": "来源检查"},
+            filename="公告.html",
+            content=HTML_DOCUMENT,
+        )
+        status, _headers, created = self._json(
+            "POST",
+            "/api/v1/personal/cases",
+            body,
+            headers={
+                "Content-Type": "multipart/form-data; boundary={0}".format(BOUNDARY),
+                "Origin": "http://evil.example",
+            },
+        )
+        self.assertEqual(status, 200, created)
+        case_id = created["case"]["case_id"]
+        status, _headers, _payload = self._request(
+            "GET",
+            "/api/v1/personal/cases/{0}".format(case_id),
+            headers={"Origin": "http://evil.example"},
+        )
+        self.assertEqual(status, 200)
+        status, _headers, _raw = self._request(
+            "GET", "/", headers={"Origin": "http://evil.example"}
+        )
+        self.assertEqual(status, 200)
+        # The classic board and existing write routes keep the Origin check.
+        status, _headers, _raw = self._request(
+            "GET", "/board", headers={"Origin": "http://evil.example"}
+        )
+        self.assertEqual(status, 403)
+        status, _headers, _payload = self._json(
+            "POST",
+            "/api/v1/human-responses",
+            {"task_id": "missing", "decision": "acknowledge",
+             "actor": "a", "expected_version": 1},
+            headers={"Origin": "http://evil.example"},
+            csrf=True,
+        )
+        self.assertEqual(status, 403)
+
     def test_limits_are_rendered_without_credentials(self):
         status, _headers, raw = self._request("GET", "/")
         page = raw.decode("utf-8")

@@ -8,7 +8,7 @@ network call.
 
 Usage:
 
-    python tests/personal_page_fixture_server.py --port 8769 [--xss] [--pending-polls 1]
+    python tests/personal_page_fixture_server.py --port 8769 [--xss] [--pending-polls 1] [--race]
     python tests/personal_page_fixture_server.py --port 8769 --real-entry
 
 The printed ``url:`` line is the page to open. Stop with Ctrl-C.
@@ -73,6 +73,8 @@ def main() -> int:
                         help="return running once, then complete on the first poll")
     parser.add_argument("--real-entry", action="store_true",
                         help="use stock_agent.personal_research with a local fake model client")
+    parser.add_argument("--race", action="store_true",
+                        help="delay the 600519 detail response to exercise stale-click handling")
     args = parser.parse_args()
     state = Path(args.state_dir) if args.state_dir else Path(
         tempfile.mkdtemp(prefix="personal-page-fixture-")
@@ -90,9 +92,22 @@ def main() -> int:
         from stock_agent import personal_research as module
 
         config["personal_research"]["model_client"] = _fake_model_client
+        if args.race:
+            original_get_case = module.get_case
+
+            def delayed_get_case(store, *, case_id):
+                detail = original_get_case(store, case_id=case_id)
+                if str(detail.get("symbol") or "") == "600519":
+                    time.sleep(1.2)
+                return detail
+
+            module.get_case = delayed_get_case
     else:
         module = StubPersonalResearch(xss=args.xss)
         module.pending_polls = max(0, int(args.pending_polls))
+        if args.race:
+            module.slow_symbols = {"600519"}
+            module.slow_seconds = 1.2
     server = create_task_board_server(
         store,
         host="127.0.0.1",

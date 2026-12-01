@@ -837,14 +837,27 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
             payload["task"] = task
         self._send_json(200, payload)
 
-    def _valid_loopback(self) -> bool:
-        host = self.headers.get("Host", "")
-        if not _is_loopback_host(host):
-            return False
+    def _valid_host(self) -> bool:
+        return _is_loopback_host(self.headers.get("Host", ""))
+
+    def _valid_origin(self) -> bool:
         origin = self.headers.get("Origin", "")
-        if origin and not _is_loopback_host(urlparse(origin).netloc):
-            return False
-        return True
+        return not origin or _is_loopback_host(urlparse(origin).netloc)
+
+    def _valid_loopback(self) -> bool:
+        return self._valid_host() and self._valid_origin()
+
+    def _is_personal_path(self, path: str) -> bool:
+        """Personal page routes skip the Origin forgery check (plan §2.2).
+
+        The loopback Host check still runs for every route; the classic board,
+        personal login/logout and workspace/human-response routes keep their
+        original Origin validation.
+        """
+
+        if path == "/personal" or path.startswith("/api/v1/personal/cases"):
+            return True
+        return path == "/" and self._personal_enabled()
 
     # ---- stage-1 personal page (web/HTTP only; entry is a stub seam) ----
     def _personal_enabled(self) -> bool:
@@ -1138,7 +1151,10 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
-        if not self._valid_loopback():
+        if not self._valid_host():
+            self._send_json(403, {"error": "loopback only"})
+            return
+        if not self._is_personal_path(parsed.path) and not self._valid_origin():
             self._send_json(403, {"error": "loopback only"})
             return
         store: TaskStore = self.server.task_store
@@ -1316,7 +1332,10 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        if not self._valid_loopback():
+        if not self._valid_host():
+            self._send_json(403, {"error": "loopback only"})
+            return
+        if not self._is_personal_path(parsed.path) and not self._valid_origin():
             self._send_json(403, {"error": "loopback only"})
             return
         # ---- R10 personal session routes (fail closed without a store) ----

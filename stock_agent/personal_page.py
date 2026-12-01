@@ -751,6 +751,7 @@ button:disabled{opacity:.55;cursor:wait}
 
   var currentCase = null;
   var selectedTaskId = "";
+  var openCaseSeq = 0;
   var pollTimer = null;
   var pollCaseId = "";
   var pollStartedAt = 0;
@@ -1343,8 +1344,16 @@ button:disabled{opacity:.55;cursor:wait}
     return true;
   }
 
+  function markSelectedCase() {
+    Array.prototype.forEach.call(caseList.querySelectorAll('.case-link'), function (button) {
+      var selected = currentCase && button.getAttribute('data-case-id') === currentCase.case_id;
+      button.classList.toggle('selected', !!selected);
+    });
+  }
+
   function renderCase(detail, message, scroll) {
     currentCase = detail;
+    markSelectedCase();
     casePanel.hidden = false;
     caseTitle.textContent = (detail.symbol || "（未知标的）") + " 的个案";
     caseMeta.textContent = "";
@@ -1397,27 +1406,38 @@ button:disabled{opacity:.55;cursor:wait}
     }
     setStatus("processing", "处理中…（" + (latest.status || "processing") + "）");
     pollTimer = setTimeout(function () {
-      api("/api/v1/personal/cases/" + encodeURIComponent(detail.case_id))
+      var caseId = detail.case_id;
+      api("/api/v1/personal/cases/" + encodeURIComponent(caseId))
         .then(function (out) {
+          if (pollCaseId !== caseId) return;  // another case was selected
           if (!out.case) throw { code: "error", message: "案件数据为空" };
           renderCase(out.case, "", false);
         })
-        .catch(function (err) { stopPoll(); showError(err); });
+        .catch(function (err) {
+          if (pollCaseId !== caseId) return;
+          stopPoll();
+          showError(err);
+        });
     }, POLL_INTERVAL_MS);
   }
 
   function openCase(caseId, message) {
+    var seq = ++openCaseSeq;
     stopPoll();
     setStatus("processing", "正在打开案件…");
     return api("/api/v1/personal/cases/" + encodeURIComponent(caseId))
       .then(function (out) {
+        if (seq !== openCaseSeq) return null;  // stale click response
         if (!out.case) throw { code: "not_found", message: "案件不存在" };
         selectedTaskId = "";
         setStatus("", "");
         renderCase(out.case, message);
         return out.case;
       })
-      .catch(showError);
+      .catch(function (err) {
+        if (seq !== openCaseSeq) return;
+        showError(err);
+      });
   }
 
   function renderCaseList(cases) {
@@ -1427,6 +1447,7 @@ button:disabled{opacity:.55;cursor:wait}
       var item = el("li");
       var button = el("button", "case-link" + (currentCase && currentCase.case_id === entry.case_id ? " selected" : ""));
       button.type = "button";
+      button.setAttribute("data-case-id", entry.case_id || "");
       var symbol = el("span", "csym", entry.symbol || "（未知标的）");
       button.appendChild(symbol);
       button.appendChild(document.createTextNode(entry.question || "（无问题文本）"));

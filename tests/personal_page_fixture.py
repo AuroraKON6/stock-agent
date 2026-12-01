@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import itertools
 import threading
+import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -28,6 +29,8 @@ class StubPersonalResearch:
         self.calls: List[Dict[str, Any]] = []
         self.fail_next: Optional[BaseException] = None
         self.pending_polls = 0
+        self.slow_symbols = set()
+        self.slow_seconds = 0.0
         self.xss = xss
         self.result_error = result_error
 
@@ -99,7 +102,13 @@ class StubPersonalResearch:
                 case["pending"] -= 1
                 if case["pending"] == 0:
                     self._complete_case(case)
-            return self._detail(case)
+            snapshot = self._detail(case)
+            delay = self.slow_seconds if case["symbol"] in self.slow_symbols else 0.0
+        # Sleep outside the lock so another case can be served while this
+        # response is in flight (the stale-history regression).
+        if delay:
+            time.sleep(delay)
+        return snapshot
 
     def list_cases(self, store: Any) -> List[Dict[str, Any]]:
         with self._lock:

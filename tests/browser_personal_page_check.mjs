@@ -3,7 +3,7 @@
 // Zero npm dependencies: launches an installed Chrome/Chromium and drives it
 // over the DevTools protocol. Start the fixture first:
 //
-//   python3 tests/personal_page_fixture_server.py --port 8769 --xss --pending-polls 1
+//   python3 tests/personal_page_fixture_server.py --port 8769 --xss --pending-polls 1 --race
 //   node tests/browser_personal_page_check.mjs --url http://127.0.0.1:8769/
 //
 // The fixture returns one deferred (running) result so this check also proves
@@ -298,6 +298,54 @@ try {
         JSON.stringify(reopened.tabs));
   check("reopen_shows_selected_version_and_original",
         reopened.text.includes(uploadName) && reopened.text.includes("账期调整"));
+
+  // ---- history race: a slow older detail response must not win -----------
+  // Start the server with --race: symbol 600519's detail response is delayed.
+  async function createCase(symbol, question) {
+    const form = new FormData();
+    form.append("symbol", symbol);
+    form.append("question", question);
+    form.append("file", new File(
+      ["<html><body><p>", symbol, " 公告：营业收入同比增长 12.3%。</p></body></html>"],
+      "公告-" + symbol + ".html", { type: "text/html" }
+    ));
+    const response = await fetch(new URL("api/v1/personal/cases", pageUrl), {
+      method: "POST", body: form,
+    });
+    const data = await response.json();
+    if (!response.ok || data.status !== "ok") {
+      throw new Error("create case failed: " + response.status + " " + JSON.stringify(data));
+    }
+    return data.case;
+  }
+  const slowCase = await createCase("600519", "慢请求案件");
+  const fastCase = await createCase("600900", "最后点击的案件");
+  await send("Page.reload");
+  await waitFor("document.readyState === 'complete' && !!window.__personalPageState",
+                10000, "race reload");
+  const slowSelector = `.case-link[data-case-id="${slowCase.case_id}"]`;
+  const fastSelector = `.case-link[data-case-id="${fastCase.case_id}"]`;
+  await waitFor(`!!document.querySelector('${slowSelector}')`, 10000, "slow case entry");
+  await waitFor(`!!document.querySelector('${fastSelector}')`, 10000, "fast case entry");
+  await evaluate(`document.querySelector('${slowSelector}').click(); true`);
+  await sleep(150);
+  await evaluate(`document.querySelector('${fastSelector}').click(); true`);
+  await sleep(2000);  // longer than the fixture's slow response
+  const race = await evaluate(`(() => ({
+    state: window.__personalPageState(),
+    title: document.getElementById('case-title').textContent,
+    parent: document.getElementById('followup-parent').textContent,
+    selectedLink: (document.querySelector('.case-link.selected') || {}).getAttribute
+      ? document.querySelector('.case-link.selected').getAttribute('data-case-id') : ''
+  }))()`);
+  const fastTask = fastCase.versions[fastCase.versions.length - 1].task_id;
+  check("history_keeps_last_clicked_case",
+        race.state.case_id === fastCase.case_id &&
+        race.state.symbol === "600900" &&
+        race.title.indexOf("600900") === 0 &&
+        race.selectedLink === fastCase.case_id,
+        JSON.stringify(race));
+  check("race_followup_targets_last_case", race.parent.includes(fastTask), race.parent);
 
   if (screenshotPath) {
     await evaluate(
