@@ -425,6 +425,24 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertEqual(claimed["task_id"], old["task_id"],
                          "个人版本恢复后不得进入旧队列")
 
+    def test_relation_qualifier_and_ascii_whitelists(self):
+        from stock_agent.personal_research import (
+            _metric_name_is_affirmative, _value_assertions_affirmative)
+
+        self.assertTrue(_value_assertions_affirmative("实际税负为10%"))
+        self.assertTrue(_value_assertions_affirmative(
+            "公司每股派发现金红利 0.79 元（含税）"))
+        for text in ("实际税负高于10%", "实际税负低于10%",
+                     "实际税负超过10%", "实际税负至少10%",
+                     "实际税负至多10%", "实际税负约为10%",
+                     "实际税负为10%（除外）"):
+            self.assertFalse(_value_assertions_affirmative(text), text)
+        self.assertTrue(_metric_name_is_affirmative("实际税负"))
+        self.assertTrue(_metric_name_is_affirmative("revenue"))
+        self.assertTrue(_metric_name_is_affirmative("dividend"))
+        self.assertFalse(_metric_name_is_affirmative("税负除外"))
+        self.assertFalse(_metric_name_is_affirmative("税负 excluded"))
+
     def test_value_assertion_whitelist_and_metric_nouns(self):
         from stock_agent.personal_research import (
             _metric_name_is_affirmative, _value_assertions_affirmative)

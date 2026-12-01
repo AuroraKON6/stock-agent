@@ -1155,6 +1155,13 @@ _METRIC_NOUNS = (
     "股本", "市值", "收益", "比率", "比例", "净值", "资产", "负债",
     "每股", "EPS", "EBITDA",
 )
+_ASCII_METRIC_NOUNS = (
+    "revenue", "income", "profit", "dividend", "eps", "margin",
+    "cash_flow", "net_profit", "earnings",
+)
+# 数值后面只允许这些括号限定；其它括号内容（除外/排除…）不认证。
+_TRAILING_QUALIFIERS = {"含税", "不含税", "税后", "税前"}
+_RELATION_WORDS = ("等于", "为", "是")
 
 
 def _value_positions(text: str) -> List[Dict[str, Any]]:
@@ -1169,14 +1176,39 @@ def _value_positions(text: str) -> List[Dict[str, Any]]:
 
 
 def _strip_trailing_qualifiers(text: str) -> str:
-    """去掉值后面的「（含税）」等括号限定与句末标点。"""
+    """只去掉白名单括号限定（含税/税后…）与句末标点；其它括号不认证。"""
     text = text.strip().rstrip("，,。；;、 \t\n")
     while text:
-        match = re.search(r"[（(][^（）()]*[）)]$", text)
+        match = re.search(r"[（(]([^（）()]*)[）)]$", text)
         if match is None:
+            break
+        content = re.sub(r"\s+", "", match.group(1))
+        if content not in _TRAILING_QUALIFIERS:
             break
         text = text[:match.start()].rstrip("，,。；;、 \t\n")
     return text
+
+
+_RELATION_MODIFIERS = ("约", "近", "大", "小", "高", "低", "超", "至",
+                       "多", "少", "逾", "几", "不", "未", "无", "非")
+
+
+def _relation_supported(before: str) -> bool:
+    """数值前的等值关系：为/是/等于，或指标名词/计量名词的隐式归属。
+
+    高于/低于/超过/大于/小于/至少/至多/约 等比较关系不在白名单内；
+    「约为/约等于」这类副词化等值也不认证（等值词前不得带修饰语）。
+    """
+    before = before.rstrip()
+    if not before:
+        return False
+    for word in _RELATION_WORDS:
+        if before.endswith(word):
+            prefix = before[:-len(word)]
+            if prefix and prefix[-1] in _RELATION_MODIFIERS:
+                return False
+            return True
+    return any(before.endswith(noun) for noun in _METRIC_NOUNS)
 
 
 def _value_assertions_affirmative(text: str) -> bool:
@@ -1193,6 +1225,8 @@ def _value_assertions_affirmative(text: str) -> bool:
         if not values:
             return False
         last = values[-1]
+        if not _relation_supported(clause[:last["start"]]):
+            return False
         suffix = clause[last["end"]:].lstrip()
         if suffix.startswith(last["unit"]):
             suffix = suffix[len(last["unit"]):]
@@ -1207,12 +1241,15 @@ def _has_value_number(text: str) -> bool:
 
 
 def _metric_name_is_affirmative(name: str) -> bool:
-    """指标名必须是名词短语（含指标名词）；ASCII 名称沿用现有路径。"""
+    """指标名必须以指标名词结尾（ASCII 名称同样走名词短语校验）。"""
     if not name:
         return False
-    if re.search(r"[A-Za-z]", name):
-        return True
-    return any(noun in name for noun in _METRIC_NOUNS)
+    stripped = name.strip()
+    if re.fullmatch(r"[A-Za-z0-9_ .\-]+", stripped):
+        lowered = re.sub(r"[\d_ .\-]+$", "", stripped.lower())
+        return any(lowered.endswith(noun) for noun in _ASCII_METRIC_NOUNS)
+    without_tail = re.sub(r"[\d_ .\-]+$", "", stripped)
+    return any(without_tail.endswith(noun) for noun in _METRIC_NOUNS)
 
 
 def _trailing_condition_of(prefix: str) -> str:
