@@ -1035,6 +1035,20 @@ def _subject_of(text: str) -> str:
     return ""
 
 
+def _sets_subject_scope(clause: str) -> bool:
+    """只有「（N）对于…股东」这类适用对象句才把主体传给后续金额句。
+
+    「登记在册的全体股东」这类程序性描述不是适用范围声明，不能把后面的
+    分红事实错误地标成全体股东专属。
+    """
+    stripped = clause.strip()
+    if not _subject_of(stripped):
+        return False
+    return bool(re.match(r"^[（(]?\d*[）)]?\s*对于", stripped)
+                or stripped.startswith("对于")
+                or "适用于" in stripped)
+
+
 def _clause_fact(clause: str) -> Optional[Dict[str, Any]]:
     """从一个短句抽出一条可核对事实：主体 + 期间 + 口径 + 数额 + 单位。"""
     clause = clause.strip()
@@ -1084,9 +1098,8 @@ def _text_facts(text: str, *, carry_subject: bool = False) -> List[Dict[str, Any
     facts: List[Dict[str, Any]] = []
     current_subject = ""
     for clause in re.split(r"[，。；\n！？、]", text):
-        subject = _subject_of(clause)
-        if subject:
-            current_subject = subject
+        if _sets_subject_scope(clause):
+            current_subject = _subject_of(clause)
         fact = _clause_fact(clause)
         if fact is None:
             continue
@@ -1104,7 +1117,13 @@ def _claim_fact_matches(claim: Dict[str, Any], fact: Dict[str, Any]) -> bool:
     if claim["value"] != fact["value"]:
         return False
     claim_subject = _subject_of(claim["text"])
-    if claim_subject and fact.get("subject") != claim_subject:
+    fact_subject = str(fact.get("subject") or "")
+    if fact_subject:
+        # 限定主体的证据只能支持同一主体；省略或扩大主体的结论不予认证。
+        if claim_subject != fact_subject:
+            return False
+    elif claim_subject:
+        # 结论声称了主体，但证据没有适用范围，无法确认。
         return False
     if claim["caliber"] and fact["caliber"] != claim["caliber"]:
         return False
@@ -1150,7 +1169,12 @@ def _metric_fact_candidates(metric: Dict[str, Any],
               if any(member in name for member in group)]
     candidates: List[Dict[str, Any]] = []
     for fact in facts:
-        if subject and fact.get("subject") != subject:
+        fact_subject = str(fact.get("subject") or "")
+        if fact_subject:
+            if subject != fact_subject:
+                continue
+        elif subject:
+            # 指标声称主体，但引用没有适用范围；不能把限定证据当通用证据。
             continue
         if caliber and fact["caliber"] != caliber:
             continue

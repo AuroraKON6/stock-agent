@@ -770,23 +770,23 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertIsNone(subject_metrics[3]["value"])
         self.assertFalse(subject_metrics[3]["verified"])
         # 限定主体（QFII）的引文不能支持「所有股东」的泛化结论。
+        contexts = ["QFII股东", "所有股东", "所有投资者", "股东"]
         scope_payload = {
             "analysis": [
-                {"text": "QFII股东税后每股现金红利为0.711元",
-                 "citation_ids": ["qfii"]},
-                {"text": "所有股东税后每股现金红利为0.711元",
-                 "citation_ids": ["qfii"]},
+                {"text": "{0}税后每股现金红利为0.711元".format(context),
+                 "citation_ids": ["qfii"]}
+                for context in contexts
             ],
             "counterevidence": [
-                {"text": "所有股东税后每股现金红利为0.711元",
-                 "citation_ids": ["qfii"]},
+                {"text": "{0}税后每股现金红利为0.711元".format(context),
+                 "citation_ids": ["qfii"]}
+                for context in contexts[2:]
             ],
             "citations": [{"id": "qfii", "quote": qfii_quote}],
             "metrics": [
-                {"name": "QFII股东税后每股现金红利", "value": 0.711,
-                 "unit": "元", "citation_id": "qfii"},
-                {"name": "所有股东税后每股现金红利", "value": 0.711,
-                 "unit": "元", "citation_id": "qfii"},
+                {"name": "{0}税后每股现金红利".format(context),
+                 "value": 0.711, "unit": "元", "citation_id": "qfii"}
+                for context in contexts
             ],
         }
         scope_case = open_case(
@@ -796,12 +796,15 @@ class PersonalResearchCaseTests(unittest.TestCase):
         scope_result = scope_case["versions"][0]["result"]
         self.assertTrue(scope_result["analysis"][0].endswith(
             "（出处：600900-2026-027-scope.PDF 第3页）"))
-        self.assertTrue(scope_result["analysis"][1].endswith("【待核实】"))
-        self.assertTrue(scope_result["counterevidence"][0].endswith("【待核实】"))
+        for item in scope_result["analysis"][1:]:
+            self.assertTrue(item.endswith("【待核实】"), item)
+        for item in scope_result["counterevidence"]:
+            self.assertTrue(item.endswith("【待核实】"), item)
         self.assertEqual(scope_result["metrics"][0]["value"], 0.711)
         self.assertTrue(scope_result["metrics"][0]["verified"])
-        self.assertIsNone(scope_result["metrics"][1]["value"])
-        self.assertFalse(scope_result["metrics"][1]["verified"])
+        for metric in scope_result["metrics"][1:]:
+            self.assertIsNone(metric["value"], metric)
+            self.assertFalse(metric["verified"], metric)
 
     def test_quota_rejects_second_call_and_client_is_called_once(self):
         client = FakeClient([html_payload()])
