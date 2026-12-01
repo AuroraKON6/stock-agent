@@ -659,6 +659,10 @@ pycparser==3.11 \
     --hash=sha256:51d5a8ba2be0bbe440b99d2112604c95bbbc3c2748a64260186c541e1729cd80 \
     --hash=sha256:d875f09c3507d00e1aba0eecc6dcadc1352f30fff09dc6bff2f1c2935e97c2bc
     # via cffi
+pypdf==6.21.4 \
+    --hash=sha256:33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c \
+    --hash=sha256:c8817e3f888d47a087872ded69812c1ef30cacb871d6e053e0c00bbaf0bc2163
+    # via -r requirements-optional.txt
 pysnowball==0.1.8 \
     --hash=sha256:1073bdfb77636cbc598535602fa6778e031118aee4bd00a1354e2e000763e2fc \
     --hash=sha256:9166448f5e8142b96a8004f7362eaafae0192e61bf8a042f6ac48f2c8f6a660a

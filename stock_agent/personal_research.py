@@ -19,9 +19,12 @@
   被旧 worker 抢走。
 - 数值优先由 Python 决定：引用先在解析出的原文段落/物理页中逐字核对，
   指标数值从核对到的原文片段里重新解析（模型给的值只作为待比对声明）；
+  结论与指标都要绑定到原文事实的期间（中期/全年/本次）、口径（每股/总额）、
+  金额与单位，金额出现在同一段但期间或口径不符时同样标「待核实」；
   可声明的派生指标由 :mod:`stock_agent.fact_calculators` 以 Decimal 重算，
-  并用 :mod:`stock_agent.facts_service` 核对模型声明。原文里找不到、
-  或引用对不上原文的结论一律标注「待核实」，缺值保持 ``null``。
+  并用 :mod:`stock_agent.facts_service` 核对模型声明（个人入口另支持
+  「股数 × 每股金额 → 总额」的窄乘法）。原文里找不到、或引用对不上原文的
+  结论一律标注「待核实」，缺值保持 ``null``。
 - 模型入口沿用本地 ``llm_agent`` 配置（OpenAI-compatible ``base_url`` / ``model``，
   密钥只从 ``LLM_API_KEY`` / ``DEEPSEEK_API_KEY`` 环境变量读取），每日次数与
   单次超时使用个人入口自己的有限默认值（``personal_research`` 配置节），
@@ -31,7 +34,8 @@
   案件详情给出路径与摘要，重开数据库后仍可回查；引用带文件名、物理页/段落
   编号与原文片段。文本层 PDF 优先走机构冻结的 ``pdf-text-v1``；遇到中文公告
   常见的 CID/Type0 + ToUnicode 字体时，由 :mod:`stock_agent.personal_pdf`
-  按物理页解码（扫描件仍显式报错，不做 OCR）。
+  按物理页解码；压缩对象流等子集外结构交给固定版 ``pypdf``（6.21.4，个人
+  镜像需安装同一版本）按物理页读取（扫描件仍显式报错，不做 OCR）。
 
 配置与默认值（全部为有限值，不含密钥本身）：
 
@@ -70,7 +74,7 @@ from .evidence_parsing import _BLOCK_TAGS, _DROP_CONTENT_TAGS, extract_body
 from .fact_calculators import FactCalculationError, execute_operation
 from .facts_service import FactVerificationError, verify_computed_fact
 from .llm_agent import _read_json_response_with_deadline, _select_api_key
-from .personal_pdf import _is_wide, extract_pdf_text_personal
+from .personal_pdf import _is_wide, extract_pdf_text_personal, extract_pdf_text_pypdf
 from .task_runtime import TaskStore
 from .task_runtime.store import TaskRuntimeError
 
@@ -330,6 +334,9 @@ def _parse_document(document: bytes) -> Dict[str, Any]:
         fmt = str(parsed.get("detected_format") or "")
         if fmt == "pdf" and status == "unsupported_pdf_feature":
             fallback = extract_pdf_text_personal(document)
+            if str(fallback.get("status") or "") != "ok":
+                # 压缩对象流等个人 stdlib 子集外的文本层 PDF：交给固定版 pypdf。
+                fallback = extract_pdf_text_pypdf(document)
             if str(fallback.get("status") or "") == "ok":
                 parsed = fallback
                 status = "ok"
@@ -598,7 +605,7 @@ def _build_user_prompt(*, symbol: str, question: str, parsed: Dict[str, Any],
         '"period":"期间","citation_id":"c1"}]}\n'
         "规则：citation 的 quote 必须逐字出现在上面的原文里；metrics 的数值必须能由"
         "原文引用确认，找不到就写 null；需要计算的派生指标可额外给出 "
-        '{"computation":{"operation":"sum|difference|ratio|yoy_growth|convert_unit",'
+        '{"computation":{"operation":"sum|difference|ratio|yoy_growth|convert_unit|multiply",'
         '"inputs":["直接由原文核实的指标名", "..."]}}。不要输出 JSON 以外的内容。')
     return "\n".join(lines)
 
@@ -831,7 +838,16 @@ _ENGLISH_QUALIFIERS = {
     "实际": (("actual", "positive"),),
 }
 _UNIT_TOKENS = ("亿元", "万元", "千元", "百万元", "元/股", "港元", "美元",
-                "欧元", "%", "％", "元")
+                "欧元", "%", "％", "元", "股")
+# 同一类期间/口径用于把结论与指标的数额绑定到同一条事实。
+_PERIOD_MARKERS = (
+    ("前三季度", "ytd"), ("半年度", "interim"), ("中期", "interim"),
+    ("年度合计", "full_year"), ("全年", "full_year"),
+    ("一季度", "q1"), ("第二季度", "q2"), ("第三季度", "q3"),
+    ("第四季度", "q4"), ("本次", "current"), ("本期", "current"),
+    ("上期", "prior"),
+)
+_AGGREGATE_MARKERS = ("总额", "合计", "共计", "总金额", "累计")
 
 
 def _keyword_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]:
@@ -908,7 +924,7 @@ def _qualifier_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]
 
 def _claim_supported(text: str, evidence_texts: List[str]) -> Tuple[bool, str]:
     for check in (_keyword_support, _numbers_support, _units_support,
-                  _qualifier_support):
+                  _qualifier_support, _facts_support):
         ok, reason = check(text, evidence_texts)
         if not ok:
             return False, reason
@@ -956,6 +972,152 @@ def _metric_unit_supported(unit: Optional[str], source_text: str) -> bool:
         return True
     parts = [part for part in re.split(r"[/每]", unit) if part]
     return bool(parts) and all(part in source_text for part in parts)
+
+
+def _period_of(text: str) -> str:
+    """把文本里的期间词归一到同一组（中期/半年度、全年/年度合计…）。"""
+    for marker, group in _PERIOD_MARKERS:
+        if marker in text:
+            return group
+    return ""
+
+
+def _caliber_of(text: str) -> str:
+    """每股口径与总额/合计口径分开；无法判断时为空。
+
+    「每股累计/每股合计」仍是每股口径，所以 per_share 优先于 aggregate。
+    """
+    if any(marker in text for marker in ("每股", "元/股", "元／股")):
+        return "per_share"
+    if any(marker in text for marker in _AGGREGATE_MARKERS):
+        return "aggregate"
+    return ""
+
+
+def _unit_after(text: str, end: int) -> str:
+    tail = text[end:end + 6].lstrip()
+    for token in sorted(_UNIT_TOKENS, key=len, reverse=True):
+        if tail.startswith(token):
+            return token
+    return ""
+
+
+def _clause_fact(clause: str) -> Optional[Dict[str, Any]]:
+    """从一个短句抽出一条可核对事实：期间 + 口径 + 数额 + 单位。"""
+    clause = clause.strip()
+    if not clause:
+        return None
+    period = _period_of(clause)
+    caliber = _caliber_of(clause)
+    numbers: List[Dict[str, Any]] = []
+    for match in _NUMBER_RE.finditer(clause):
+        try:
+            value = Decimal(match.group(0).replace(",", ""))
+        except InvalidOperation:
+            continue
+        numbers.append({"value": value, "start": match.start(),
+                        "unit": _unit_after(clause, match.end())})
+    if not numbers:
+        return None
+    candidates = numbers
+    if caliber == "per_share":
+        anchor = clause.find("每股")
+        if anchor == -1:
+            anchor = clause.find("元/股")
+        after = [number for number in numbers
+                 if anchor != -1 and number["start"] >= anchor]
+        candidates = after or numbers
+    elif caliber == "aggregate":
+        positions = [clause.find(marker) for marker in _AGGREGATE_MARKERS
+                     if clause.find(marker) != -1]
+        anchor = min(positions) if positions else -1
+        after = [number for number in numbers
+                 if anchor != -1 and number["start"] >= anchor]
+        candidates = after or numbers
+    else:
+        # 没有口径词时只认带单位（元/亿元/%/股…）的数额，避免把年份当金额。
+        candidates = [number for number in numbers if number["unit"]]
+        if not candidates:
+            return None
+    with_unit = [number for number in candidates if number["unit"]]
+    chosen = with_unit[0] if with_unit else candidates[0]
+    return {"period": period, "caliber": caliber, "value": chosen["value"],
+            "unit": chosen["unit"], "text": clause}
+
+
+def _text_facts(text: str) -> List[Dict[str, Any]]:
+    facts: List[Dict[str, Any]] = []
+    for clause in re.split(r"[，。；\n！？、]", text):
+        fact = _clause_fact(clause)
+        if fact is not None:
+            facts.append(fact)
+    return facts
+
+
+def _units_compatible(left: str, right: str) -> bool:
+    return left == right or left.startswith(right) or right.startswith(left)
+
+
+def _claim_fact_matches(claim: Dict[str, Any], fact: Dict[str, Any]) -> bool:
+    if claim["value"] != fact["value"]:
+        return False
+    if claim["caliber"] and fact["caliber"] != claim["caliber"]:
+        return False
+    if claim["period"]:
+        if fact["period"] and fact["period"] != claim["period"]:
+            return False
+        if not fact["period"] and claim["period"] != "current":
+            return False
+    if claim["unit"] and fact["unit"] and not _units_compatible(
+            claim["unit"], fact["unit"]):
+        return False
+    for group in _KEYWORD_GROUPS:
+        if any(member in claim["text"] for member in group) and not any(
+                member in fact["text"] for member in group):
+            return False
+    return True
+
+
+def _facts_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]:
+    """结论的每个数额都要在同期间/同口径的原文事实上有对应。"""
+    claims = _text_facts(text)
+    if not claims:
+        return True, ""
+    evidence_facts: List[Dict[str, Any]] = []
+    for evidence in evidence_texts:
+        evidence_facts.extend(_text_facts(evidence))
+    if not evidence_facts:
+        return True, ""
+    for claim in claims:
+        if not any(_claim_fact_matches(claim, fact) for fact in evidence_facts):
+            return False, "结论中的数额「{0}{1}」没有同期间/同口径的原文依据".format(
+                claim["value"], claim["unit"])
+    return True, ""
+
+
+def _metric_fact_candidates(metric: Dict[str, Any],
+                            facts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    name = metric["name"]
+    period = _period_of(name) or _period_of(str(metric.get("period") or ""))
+    caliber = _caliber_of(name)
+    groups = [group for group in _KEYWORD_GROUPS
+              if any(member in name for member in group)]
+    candidates: List[Dict[str, Any]] = []
+    for fact in facts:
+        if caliber and fact["caliber"] != caliber:
+            continue
+        if period:
+            if fact["period"] and fact["period"] != period:
+                continue
+            if not fact["period"] and period != "current":
+                continue
+        if groups and not all(any(member in fact["text"] for member in group)
+                              for group in groups):
+            continue
+        if not _metric_unit_supported(metric.get("unit"), fact["text"]):
+            continue
+        candidates.append(fact)
+    return candidates
 
 
 def _verify_citations(raw_citations: List[Dict[str, Any]],
@@ -1059,6 +1221,41 @@ def _stated_metric(metric: Dict[str, Any], parsed: Dict[str, Any],
         return {**base, "value": None, "verified": False, "status": "待核实",
                 "note": "没有可在原文中核对的引用，数值保持 null"}
     source_text = source["source_text"]
+    facts = _text_facts(source_text)
+    if facts:
+        candidates = _metric_fact_candidates(metric, facts)
+        if not candidates:
+            return {**base, "value": None, "verified": False, "status": "待核实",
+                    "source_quote": source_text, "locator": source["locator"],
+                    "note": "引用中没有与该指标期间/口径匹配的数额，数值保持 null"}
+        claimed = _claim_decimal(metric.get("claimed_value"))
+        if claimed is not None:
+            matching = [fact for fact in candidates if fact["value"] == claimed]
+            if not matching:
+                return {**base, "value": None, "verified": False,
+                        "status": "待核实",
+                        "source_quote": source_text,
+                        "locator": source["locator"],
+                        "note": "模型声明值与原文中该指标期间/口径的数额不一致，"
+                                "数值保持 null"}
+            value = claimed
+            note = ""
+        else:
+            values = {fact["value"] for fact in candidates}
+            if len(values) != 1:
+                return {**base, "value": None, "verified": False,
+                        "status": "待核实",
+                        "source_quote": source_text,
+                        "locator": source["locator"],
+                        "note": "原文同期间/口径有多个数额，无法确定，数值保持 null"}
+            value = next(iter(values))
+            note = "原文中与指标名/期间对应的数额"
+        fact = next(fact for fact in candidates if fact["value"] == value)
+        return {**base, "value": float(value), "verified": True,
+                "status": "已核对", "source_quote": source_text,
+                "locator": source["locator"], "source_fact": fact["text"],
+                **({"note": note} if note else {})}
+    # 无结构化事实（例如英文原文、无单位金额）时才退回词锚点定位。
     anchor = _metric_anchor(source_text, metric["name"])
     if anchor is None:
         return {**base, "value": None, "verified": False, "status": "待核实",
@@ -1085,6 +1282,44 @@ def _stated_metric(metric: Dict[str, Any], parsed: Dict[str, Any],
             **({"note": note} if note else {})}
 
 
+def _multiply_receipt(facts: List[Dict[str, Any]],
+                      input_names: List[str]) -> Dict[str, Any]:
+    """个人入口的乘法回执：仅支持「股数 × 每股金额 → 金额」。
+
+    fact_calculators 的机构白名单不含乘法；这里只为个人分红总额做一条窄且
+    可审计的 Decimal 计算，单位规则不满足时显式拒绝。
+    """
+    if len(facts) != 2:
+        raise ValueError("multiply takes exactly two input facts")
+    units = [str(fact.get("unit") or "") for fact in facts]
+    if set(units) != {"股", "元/股"} and set(units) != {"股", "元"}:
+        raise ValueError(
+            "multiply inputs must be 股 and 元/股 (or 股 and 元), got {0}".format(
+                sorted(units)))
+    values = [Decimal(str(fact["value"])) for fact in facts]
+    result = values[0] * values[1]
+    rounded = result.quantize(Decimal("0.000001"))
+    return {
+        "operation": "multiply",
+        "inputs": [
+            {"fact_id": str(fact.get("fact_id") or ""),
+             "value": fact.get("value"),
+             "unit": str(fact.get("unit") or ""),
+             "period": str(fact.get("period") or "")}
+            for fact in facts
+        ],
+        "params": {},
+        "result": {"value": float(rounded), "decimal_text": str(rounded),
+                   "unit": "元"},
+        "rounding": {"mode": "ROUND_HALF_UP", "places": 6},
+        "computed_with": "decimal",
+        "allow_mixed_periods": True,
+        "input_periods": sorted({str(fact.get("period") or "")
+                                 for fact in facts}),
+        "input_names": list(input_names),
+    }
+
+
 def _computed_metric(metric: Dict[str, Any], stated: Dict[str, Dict[str, Any]],
                      parsed: Dict[str, Any],
                      citations_by_id: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
@@ -1108,12 +1343,18 @@ def _computed_metric(metric: Dict[str, Any], stated: Dict[str, Dict[str, Any]],
         facts.append({"fact_id": name, "value": source["value"],
                       "unit": source.get("unit") or "",
                       "period": source.get("period") or ""})
-    period_spanning = operation in _PERIOD_SPANNING_OPERATIONS
+    cumulative = any(marker in str(metric["name"]) for marker in
+                     ("累计", "合计", "总额", "全年", "年度合计"))
+    period_spanning = (operation in _PERIOD_SPANNING_OPERATIONS
+                       or operation == "multiply" or cumulative)
     try:
-        receipt = execute_operation(
-            operation, inputs=facts,
-            allow_mixed_periods=period_spanning)
-    except FactCalculationError as exc:
+        if operation == "multiply":
+            receipt = _multiply_receipt(facts, input_names)
+        else:
+            receipt = execute_operation(
+                operation, inputs=facts,
+                allow_mixed_periods=period_spanning)
+    except (FactCalculationError, ValueError) as exc:
         return {**base, "value": None, "verified": False, "status": "待核实",
                 "computation": {"operation": operation, "inputs": input_names},
                 "note": "Python 计算被拒绝：{0}".format(exc)}

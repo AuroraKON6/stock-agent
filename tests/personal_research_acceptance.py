@@ -308,6 +308,12 @@ def _real_pdf_case(checks: List[Dict[str, Any]], path: Path) -> Dict[str, Any]:
             _check(checks, "real_pdf_metric_from_python",
                    result["metrics"][0]["value"] == 0.79,
                    "每股现金红利={0}".format(result["metrics"][0]["value"]))
+            stock_connect_metric = result["metrics"][1]
+            _check(checks, "real_pdf_stock_connect_metric",
+                   stock_connect_metric["name"] == "沪股通税后每股红利" and
+                   stock_connect_metric["value"] == 0.711 and
+                   stock_connect_metric["verified"],
+                   json.dumps(stock_connect_metric, ensure_ascii=False, default=str))
             return {"path": str(path), "sha256": digest,
                     "page_count": result["document"]["segment_count"],
                     "sample": _result_samples(result)}

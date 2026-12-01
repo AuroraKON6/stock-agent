@@ -5,10 +5,12 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
 import unittest
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -29,7 +31,7 @@ HTML_FIXTURE = """<!doctype html>
 <body>
 <h1>示例科技 2025 年第三季度业绩预告</h1>
 <p>公司预计 2025 年前三季度实现营业收入 120.5 亿元，同比增长 18.2%。</p>
-<p>归属于上市公司股东的净利润预计为 15.3 亿元，同比增长 12.4%。</p>
+<p>2025 年前三季度归属于上市公司股东的净利润预计为 15.3 亿元，同比增长 12.4%。</p>
 <div>风险提示：上述数据为初步测算，未经审计。</div>
 <script>var secret = "不要引用这段脚本";</script>
 </body></html>"""
@@ -126,12 +128,65 @@ def build_cid_pdf(pages):
     return bytes(out)
 
 
+def build_objstm_pdf():
+    """构造页对象放进压缩对象流的 PDF（个人 stdlib 子集外，pypdf 可读）。"""
+    pdf = bytearray(b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n")
+    offsets = {}
+
+    def obj(number, content):
+        offsets[number] = len(pdf)
+        pdf.extend("{0} 0 obj\n".format(number).encode() + content
+                   + b"\nendobj\n")
+
+    def stream(properties, content):
+        return (b"<< " + properties + " /Length {0} >>\nstream\n".format(
+            len(content)).encode() + content + b"\nendstream")
+
+    obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+    contents = [
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 7 0 R >> >> "
+        b"/Contents 5 0 R /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 7 0 R >> >> "
+        b"/Contents 6 0 R /MediaBox [0 0 612 792] >>",
+    ]
+    body = bytearray()
+    index = bytearray()
+    for number, content in enumerate(contents, 2):
+        index.extend("{0} {1} ".format(number, len(body)).encode())
+        body.extend(content + b" ")
+    obj(5, stream(b"", b"BT /F1 12 Tf 72 720 Td (Revenue is 12 yuan.) Tj ET"))
+    obj(6, stream(b"", b"BT /F1 12 Tf 72 720 Td (Cash dividend is 3 yuan.) Tj ET"))
+    obj(7, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    obj(8, stream(b"/Type /ObjStm /N 3 /First " + str(len(index)).encode()
+                  + b" /Filter /FlateDecode",
+                  zlib.compress(index + body)))
+    offsets[9] = len(pdf)
+    entries = [(0, 0, 65535), (1, offsets[1], 0)]
+    entries.extend((2, 8, index_number) for index_number in range(3))
+    entries.extend((1, offsets[number], 0) for number in (5, 6, 7, 8, 9))
+    xref = b"".join(bytes([kind]) + field2.to_bytes(4, "big")
+                    + field3.to_bytes(2, "big")
+                    for kind, field2, field3 in entries)
+    obj(9, stream(b"/Type /XRef /Size 10 /Root 1 0 R /W [1 4 2]", xref))
+    pdf.extend("startxref\n{0}\n%%EOF\n".format(offsets[9]).encode())
+    return bytes(pdf)
+
+
+def _pypdf_available():
+    try:
+        import pypdf  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 def html_payload(analysis=("收入保持增长", "净利润保持增长"),
                  counterevidence=("数据未经审计",),
                  quotes=None, metrics=None):
     quotes = quotes or {
         "c1": "公司预计 2025 年前三季度实现营业收入 120.5 亿元，同比增长 18.2%。",
-        "c2": "归属于上市公司股东的净利润预计为 15.3 亿元",
+        "c2": "2025 年前三季度归属于上市公司股东的净利润预计为 15.3 亿元",
         "c3": "风险提示：上述数据为初步测算，未经审计。",
     }
     metrics = metrics if metrics is not None else [
@@ -418,6 +473,89 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertTrue(complete_result["citations"][0]["verified"])
         self.assertEqual(complete_result["metrics"][0]["value"], 0.79)
 
+    def test_cumulative_dividend_metrics_are_computed(self):
+        fixture = """<!doctype html><html><body>
+<p>公司已派发2025年度中期现金红利每股0.21元（含税），2025年全年现金红利为每股1.00元（含税）。</p>
+<p>本次利润分配以公司总股本100股为基数，每股派发现金红利0.79元（含税），共计派发现金红利79元（含税）。</p>
+</body></html>""".encode("utf-8")
+        payload = {
+            "analysis": [{"text": "本次每股0.79元，全年每股1.00元，本次总额79元。",
+                          "citation_ids": ["c1", "c2"]}],
+            "counterevidence": [],
+            "citations": [
+                {"id": "c1", "quote": "公司已派发2025年度中期现金红利每股0.21元（含税），2025年全年现金红利为每股1.00元（含税）。"},
+                {"id": "c2", "quote": "本次利润分配以公司总股本100股为基数，每股派发现金红利0.79元（含税），共计派发现金红利79元（含税）。"},
+            ],
+            "metrics": [
+                {"name": "中期每股派发金额", "value": 0.21, "unit": "元",
+                 "period": "2025中期", "citation_id": "c1"},
+                {"name": "本次每股派发金额", "value": 0.79, "unit": "元",
+                 "period": "本次", "citation_id": "c2"},
+                {"name": "公司总股本", "value": 100, "unit": "股",
+                 "period": "2025年年度", "citation_id": "c2"},
+                {"name": "2025年全年每股累计金额", "value": 1.00, "unit": "元",
+                 "period": "2025年",
+                 "computation": {"operation": "sum",
+                                 "inputs": ["本次每股派发金额", "中期每股派发金额"]}},
+                {"name": "本次现金红利总额", "value": 79, "unit": "元",
+                 "period": "本次",
+                 "computation": {"operation": "multiply",
+                                 "inputs": ["公司总股本", "本次每股派发金额"]}},
+            ],
+        }
+        detail = open_case(self.store, config=self.config(FakeClient([payload])),
+                           symbol="600900", question="累计与总额",
+                           filename="dividends.html", document=fixture)
+        result = detail["versions"][0]["result"]
+        metrics = {metric["name"]: metric for metric in result["metrics"]}
+        self.assertEqual(metrics["2025年全年每股累计金额"]["value"], 1.0)
+        self.assertEqual(metrics["2025年全年每股累计金额"]["status"], "已计算")
+        self.assertEqual(metrics["2025年全年每股累计金额"]["receipt"]
+                         ["computed_with"], "decimal")
+        self.assertEqual(metrics["本次现金红利总额"]["value"], 79.0)
+        self.assertEqual(metrics["本次现金红利总额"]["status"], "已计算")
+        self.assertEqual(metrics["本次现金红利总额"]["receipt"]["result"]["unit"],
+                         "元")
+        self.assertIn("（出处：dividends.html 第1段、第2段）", result["analysis"][0])
+
+    def test_object_stream_pdf_is_read_with_pypdf(self):
+        if not _pypdf_available():
+            self.skipTest("pypdf 6.21.4 is not installed in this interpreter")
+        data = build_objstm_pdf()
+        payload = {
+            "analysis": [{"text": "Revenue is 12 yuan.", "citation_ids": ["p1"]},
+                         {"text": "Cash dividend is 3 yuan.", "citation_ids": ["p2"]}],
+            "counterevidence": [],
+            "citations": [
+                {"id": "p1", "quote": "Revenue is 12 yuan."},
+                {"id": "p2", "quote": "Cash dividend is 3 yuan."},
+            ],
+            "metrics": [{"name": "dividend", "value": 3, "unit": "yuan",
+                         "citation_id": "p2"}],
+        }
+        detail = open_case(self.store, config=self.config(FakeClient([payload])),
+                           symbol="600900", question="逐页读取",
+                           filename="object-stream.pdf", document=data)
+        version = detail["versions"][0]
+        self.assertEqual(version["status"], "succeeded", version["error"])
+        result = version["result"]
+        self.assertTrue(result["document"]["parser_version"].startswith("pypdf-"))
+        citations = {citation["id"]: citation for citation in result["citations"]}
+        self.assertEqual(citations["p1"]["locator"]["number"], 1)
+        self.assertEqual(citations["p2"]["locator"]["number"], 2)
+        self.assertTrue(citations["p1"]["verified"])
+        self.assertIn("（出处：object-stream.pdf 第2页）", result["analysis"][1])
+        self.assertEqual(result["metrics"][0]["value"], 3.0)
+
+    def test_object_stream_pdf_without_pypdf_reports_dependency(self):
+        data = build_objstm_pdf()
+        with patch.dict(sys.modules, {"pypdf": None}):
+            with self.assertRaises(PersonalResearchError) as caught:
+                open_case(self.store, config=self.config(FakeClient([html_payload()])),
+                          symbol="600900", question="逐页读取",
+                          filename="object-stream.pdf", document=data)
+        self.assertIn("pypdf", str(caught.exception))
+
     def test_cid_type0_pdf_is_parsed_with_physical_pages(self):
         cid_pdf = build_cid_pdf([
             "每股现金红利0.79元（含税）",
@@ -622,10 +760,10 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertEqual(result["metrics"][0]["status"], "待核实")
         self.assertGreater(result["pending_verification_count"], 0)
 
-    def test_metric_number_is_parsed_from_verified_source_not_claim(self):
+    def test_metric_claim_mismatch_stays_null(self):
         payload = html_payload(
-            quotes={"c1": "营业收入 120.5 亿元，",
-                    "c2": "归属于上市公司股东的净利润预计为 15.3 亿元",
+            quotes={"c1": "2025 年前三季度实现营业收入 120.5 亿元，",
+                    "c2": "2025 年前三季度归属于上市公司股东的净利润预计为 15.3 亿元",
                     "c3": "风险提示：上述数据为初步测算，未经审计。"},
             metrics=[
                 {"name": "营业收入", "value": 999.9, "unit": "亿元",
@@ -635,9 +773,9 @@ class PersonalResearchCaseTests(unittest.TestCase):
                            question="首问", filename="announcement.html",
                            document=HTML_FIXTURE.encode("utf-8"))
         metric = detail["versions"][0]["result"]["metrics"][0]
-        self.assertEqual(metric["value"], 120.5)
-        self.assertTrue(metric["verified"])
-        self.assertIn("原文解析值", metric["note"])
+        self.assertIsNone(metric["value"])
+        self.assertFalse(metric["verified"])
+        self.assertIn("不一致", metric["note"])
 
     def test_derived_metric_is_recomputed_by_python(self):
         payload = html_payload(

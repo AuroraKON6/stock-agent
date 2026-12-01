@@ -37,6 +37,8 @@ from .evidence_parsing import (
 )
 
 PERSONAL_PDF_PARSER_VERSION = "personal-pdf-text-v1"
+# 个人镜像固定的兼容阅读器：压缩对象流 PDF 由它按物理页读取。
+PYPDF_PIN = "6.21.4"
 MAX_PDF_BYTES = 2 * 1024 * 1024
 
 _FONT_RESOURCE = re.compile(rb"/([A-Za-z0-9#+._-]+)\s+(\d+)\s+\d+\s+R")
@@ -719,5 +721,97 @@ def extract_pdf_text_personal(data: bytes) -> Dict[str, Any]:
         "notes": {"encoding": "tounicode-cmap",
                   "page_order": page_order,
                   **({"unmapped_cids": total_unmapped} if total_unmapped else {}),
+                  **({"incomplete_pages": incomplete_pages} if incomplete_pages else {})},
+    }
+
+
+def _sanitize_pypdf_text(text: str) -> str:
+    cleaned = "".join(
+        char if ord(char) >= 32 or char in "\t\n\r" else " "
+        for char in text)
+    return "\n".join(line.rstrip() for line in cleaned.splitlines()).strip()
+
+
+def extract_pdf_text_pypdf(data: bytes) -> Dict[str, Any]:
+    """用固定版 pypdf 读取文本层 PDF（覆盖压缩对象流等子集外结构）。
+
+    只负责按物理页取文字：加密/无文本层/读取失败都返回显式状态；缺
+    ToUnicode 时 pypdf 留下的 NUL/替换字符/数字间制表符会被标记为
+    ``text_incomplete``，由个人入口拒绝认证该页引用。
+    """
+    import io
+
+    base: Dict[str, Any] = {"parser_version": "pypdf-{0}".format(PYPDF_PIN),
+                            "detected_format": "pdf"}
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError("extract_pdf_text_pypdf accepts bytes only")
+    payload = bytes(data)
+    if not payload:
+        return {**base, "status": "empty", "reason": "empty pdf"}
+    if len(payload) > MAX_PDF_BYTES:
+        return {**base, "status": "too_large",
+                "reason": "pdf exceeds the personal extraction size limit"}
+    try:
+        import pypdf
+        from pypdf import PdfReader
+    except ImportError:
+        return {**base, "status": "unsupported_pdf_feature",
+                "reason": ("pypdf=={0} is required for compressed object-stream "
+                           "PDFs and is not installed").format(PYPDF_PIN)}
+    reader = None
+    last_error: Optional[Exception] = None
+    for strict in (True, False):
+        try:
+            reader = PdfReader(io.BytesIO(payload), strict=strict)
+            break
+        except Exception as exc:  # pypdf 的严格/宽松两档都不接受才算损坏
+            last_error = exc
+    if reader is None:
+        return {**base, "status": "corrupt",
+                "reason": "pypdf could not read the pdf ({0})".format(
+                    type(last_error).__name__)}
+    try:
+        if reader.is_encrypted:
+            return {**base, "status": "encrypted",
+                    "reason": "encrypted pdf requires a password; refusing to guess"}
+        pages: List[Dict[str, Any]] = []
+        for number, page in enumerate(reader.pages, start=1):
+            try:
+                raw_text = page.extract_text() or ""
+            except Exception:
+                raw_text = ""
+            incomplete = ("\ufffd" in raw_text or "\x00" in raw_text
+                          or re.search(r"\d\t+\d", raw_text) is not None)
+            cleaned = _sanitize_pypdf_text(raw_text)
+            pages.append({
+                "page": number,
+                "text": cleaned,
+                "char_count": len(cleaned),
+                "text_sha256": hashlib.sha256(
+                    cleaned.encode("utf-8")).hexdigest(),
+                "row_count": len(cleaned.splitlines()) if cleaned else 0,
+                "table_like": False,
+                "text_incomplete": bool(incomplete),
+            })
+    except Exception as exc:
+        return {**base, "status": "corrupt",
+                "reason": "pypdf page extraction failed ({0})".format(
+                    type(exc).__name__)}
+    if not any(page["text"] for page in pages):
+        return {**base, "status": "needs_ocr",
+                "reason": "pdf has no extractable text layer; scanned document "
+                          "requires OCR"}
+    incomplete_pages = [page["page"] for page in pages if page["text_incomplete"]]
+    version = getattr(pypdf, "__version__", PYPDF_PIN)
+    return {
+        **base,
+        "status": "ok",
+        "parser_version": "pypdf-{0}".format(version),
+        "text": "\n".join(page["text"] for page in pages),
+        "char_count": sum(page["char_count"] for page in pages),
+        "page_count": len(pages),
+        "pages": pages,
+        "incomplete_pages": incomplete_pages,
+        "notes": {"reader": "pypdf", "version": version,
                   **({"incomplete_pages": incomplete_pages} if incomplete_pages else {})},
     }
