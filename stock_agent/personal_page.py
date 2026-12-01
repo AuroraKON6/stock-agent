@@ -759,6 +759,10 @@ button:disabled{opacity:.55;cursor:wait}
   var currentCase = null;
   var selectedTaskId = "";
   var openCaseSeq = 0;
+  var caseLoading = false;
+  var followupBusy = false;
+  var pollSeq = 0;
+  var pollInFlight = false;
   var pollTimer = null;
   var pollCaseId = "";
   var pollStartedAt = 0;
@@ -1367,9 +1371,14 @@ button:disabled{opacity:.55;cursor:wait}
     });
   }
 
+  function refreshFollowupButton() {
+    followupSubmit.disabled = !!caseLoading || !!followupBusy || !currentCase;
+  }
+
   function renderCase(detail, message, scroll) {
     currentCase = detail;
     markSelectedCase();
+    refreshFollowupButton();
     casePanel.hidden = false;
     caseTitle.textContent = (detail.symbol || "（未知标的）") + " 的个案";
     caseMeta.textContent = "";
@@ -1393,44 +1402,54 @@ button:disabled{opacity:.55;cursor:wait}
   }
 
   function stopPoll() {
+    pollSeq += 1;  // invalidate every callback from a previous open
     if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = null;
     }
     pollCaseId = "";
     pollStartedAt = 0;
+    pollInFlight = false;
   }
 
   function maybePoll(detail) {
     var latest = latestVersion(detail);
+    var caseId = detail && detail.case_id ? detail.case_id : "";
     if (!latest || !isProcessing(latest.status)) {
-      if (pollCaseId === (detail && detail.case_id)) {
+      if (pollCaseId && pollCaseId === caseId) {
         stopPoll();
         if (!maybeShowVersionError(detail)) setStatus("ok", "处理完成。");
       }
       return;
     }
-    if (pollCaseId !== detail.case_id) {
+    if (pollCaseId !== caseId) {
       stopPoll();
-      pollCaseId = detail.case_id;
+      pollCaseId = caseId;
       pollStartedAt = Date.now();
     }
+    if (pollTimer || pollInFlight) return;
     if (Date.now() - pollStartedAt > POLL_LIMIT_MS) {
       setStatus("processing", "案件仍在后台处理，可稍后从「研究历史」重新打开查看。");
       stopPoll();
       return;
     }
     setStatus("processing", "处理中…（" + (latest.status || "processing") + "）");
+    var token = pollSeq;
     pollTimer = setTimeout(function () {
-      var caseId = detail.case_id;
+      pollTimer = null;
+      if (token !== pollSeq || pollCaseId !== caseId) return;
+      var requestToken = pollSeq;
+      pollInFlight = true;
       api("/api/v1/personal/cases/" + encodeURIComponent(caseId))
         .then(function (out) {
-          if (pollCaseId !== caseId) return;  // another case was selected
+          if (requestToken !== pollSeq || pollCaseId !== caseId) return;
+          pollInFlight = false;
           if (!out.case) throw { code: "error", message: "案件数据为空" };
           renderCase(out.case, "", false);
         })
         .catch(function (err) {
-          if (pollCaseId !== caseId) return;
+          if (requestToken !== pollSeq || pollCaseId !== caseId) return;
+          pollInFlight = false;
           stopPoll();
           showError(err);
         });
@@ -1440,10 +1459,14 @@ button:disabled{opacity:.55;cursor:wait}
   function openCase(caseId, message) {
     var seq = ++openCaseSeq;
     stopPoll();
+    caseLoading = true;
+    refreshFollowupButton();
     setStatus("processing", "正在打开案件…");
     return api("/api/v1/personal/cases/" + encodeURIComponent(caseId))
       .then(function (out) {
         if (seq !== openCaseSeq) return null;  // stale click response
+        caseLoading = false;
+        refreshFollowupButton();
         if (!out.case) throw { code: "not_found", message: "案件不存在" };
         selectedTaskId = "";
         setStatus("", "");
@@ -1452,6 +1475,8 @@ button:disabled{opacity:.55;cursor:wait}
       })
       .catch(function (err) {
         if (seq !== openCaseSeq) return;
+        caseLoading = false;
+        refreshFollowupButton();
         showError(err);
       });
   }
@@ -1512,6 +1537,7 @@ button:disabled{opacity:.55;cursor:wait}
 
   followupForm.addEventListener("submit", function (event) {
     event.preventDefault();
+    if (caseLoading || followupBusy) return;  // selection/another submit pending
     var question = followupQuestion.value.trim();
     if (!question) {
       setStatus("invalid_request", "请填写追问内容。");
@@ -1521,19 +1547,33 @@ button:disabled{opacity:.55;cursor:wait}
       setStatus("invalid_request", "请先在上方选择一个案件版本。");
       return;
     }
-    setBusy(followupSubmit, true);
+    var requestCaseId = currentCase.case_id;
+    var requestTaskId = selectedTaskId;
+    var requestSeq = openCaseSeq;
+    followupBusy = true;
+    refreshFollowupButton();
     setStatus("processing", "正在基于选中的版本追问，模型返回前请稍候…");
-    api("/api/v1/personal/cases/" + encodeURIComponent(currentCase.case_id) + "/followup", {
+    api("/api/v1/personal/cases/" + encodeURIComponent(requestCaseId) + "/followup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question: question, parent_task_id: selectedTaskId })
+      body: JSON.stringify({ question: question, parent_task_id: requestTaskId })
     }).then(function (out) {
+      if (requestSeq !== openCaseSeq || !currentCase || currentCase.case_id !== requestCaseId) {
+        loadCases();  // saved in its own case; only refresh history here
+        return;
+      }
       if (!out.case) throw { code: "error", message: "案件数据为空" };
       followupQuestion.value = "";
       selectedTaskId = "";
       renderCase(out.case, "追问完成，已生成第 " + ((out.case.versions || []).length) + " 版。");
       loadCases();
-    }).catch(showError).then(function () { setBusy(followupSubmit, false); });
+    }).catch(function (err) {
+      if (requestSeq !== openCaseSeq) return;
+      showError(err);
+    }).then(function () {
+      followupBusy = false;
+      refreshFollowupButton();
+    });
   });
 
   (function initLimits() {
@@ -1566,6 +1606,7 @@ button:disabled{opacity:.55;cursor:wait}
   };
   window.__personalPageOpenCase = openCase;
 
+  refreshFollowupButton();
   loadCases();
   var initial = /(?:^|[#&])case=([^&]+)/.exec(window.location.hash || "");
   if (initial) {

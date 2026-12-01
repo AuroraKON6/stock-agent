@@ -371,6 +371,128 @@ try {
         JSON.stringify(race));
   check("race_followup_targets_last_case", race.parent.includes(fastTask), race.parent);
 
+  async function getJson(url) {
+    const response = await fetch(url);
+    return response.json();
+  }
+
+  // ---- completed follow-up must not pull the page back to its old case ----
+  const followupPath = "/api/v1/personal/cases/" + fastCase.case_id + "/followup";
+  await evaluate(`(() => {
+    const originalFetch = window.fetch.bind(window);
+    window.__realFetch = originalFetch;
+    const gate = new Promise((resolve) => { window.releasePendingFollowup = resolve; });
+    window.fetch = (url, options) => {
+      const response = originalFetch(url, options);
+      if (url !== ${JSON.stringify(followupPath)} || options.method !== "POST") return response;
+      return response.then((pending) => {
+        window.pendingFollowupHttpStatus = pending.status;
+        return gate.then(() => pending);
+      });
+    };
+    document.getElementById("followup-question").value = "这是用于历史切换测试的追问。";
+    document.getElementById("followup-form").requestSubmit();
+    return true;
+  })()`);
+  await waitFor("window.pendingFollowupHttpStatus === 200", 10000, "follow-up POST completed");
+  await evaluate(`document.querySelector('${slowSelector}').click(); true`);
+  await waitFor("window.__personalPageState().case_id === " + JSON.stringify(slowCase.case_id),
+                10000, "other history case is open");
+  await evaluate("window.releasePendingFollowup(); true");
+  await waitFor("!document.querySelector('#followup-form button[type=submit]').disabled",
+                5000, "follow-up UI has processed its response");
+  await evaluate("window.fetch = window.__realFetch; true");
+  const selectedAfterFollowup = await evaluate(`(() => ({
+    state: window.__personalPageState(),
+    parent: document.getElementById("followup-parent").textContent
+  }))()`);
+  const reopenedFollowup = await getJson(
+    new URL("api/v1/personal/cases/" + fastCase.case_id, pageUrl)
+  );
+  const slowTask = slowCase.versions[slowCase.versions.length - 1].task_id;
+  check("completed_followup_stays_in_its_case",
+        reopenedFollowup.case.versions.length > fastCase.versions.length);
+  check("completed_followup_keeps_selected_history_case",
+        selectedAfterFollowup.state.case_id === slowCase.case_id &&
+        selectedAfterFollowup.parent.includes(slowTask),
+        "expected 600519; displayed " + selectedAfterFollowup.state.symbol);
+
+  // ---- reopening the same case discards the previous poll's callbacks -----
+  const pollPath = "/api/v1/personal/cases/" + fastCase.case_id;
+  const finishedDetail = await getJson(new URL(pollPath, pageUrl));
+  const runningDetail = JSON.parse(JSON.stringify(finishedDetail));
+  runningDetail.case.versions[runningDetail.case.versions.length - 1].status = "running";
+  await evaluate(`(() => {
+    const originalFetch = window.fetch.bind(window);
+    window.__realFetch = originalFetch;
+    const oldPoll = new Promise((resolve) => { window.releaseOldPoll = resolve; });
+    const currentPoll = new Promise((resolve) => { window.releaseCurrentPoll = resolve; });
+    const running = ${JSON.stringify(runningDetail)};
+    const finished = ${JSON.stringify(finishedDetail)};
+    const response = (body, status = 200) => new Response(JSON.stringify(body), {
+      status, headers: {"Content-Type":"application/json"}
+    });
+    window.historyPollRequests = 0;
+    window.fetch = (url, options) => {
+      if (url !== ${JSON.stringify(pollPath)}) return originalFetch(url, options);
+      window.historyPollRequests++;
+      switch (window.historyPollRequests) {
+        case 1:
+        case 3:
+          return Promise.resolve(response(running));
+        case 2:
+          return oldPoll.then(() => response({
+            status:"error", error: {code:"unavailable", message:"旧轮询失败"}
+          }, 503));
+        default:
+          return currentPoll.then(() => response(finished));
+      }
+    };
+    document.querySelector('${fastSelector}').click();
+    return true;
+  })()`);
+  await waitFor("window.historyPollRequests === 2", 8000, "first visit poll is in flight");
+  await evaluate(`document.querySelector('${slowSelector}').click(); true`);
+  await waitFor("window.__personalPageState().case_id === " + JSON.stringify(slowCase.case_id),
+                8000, "other case visible");
+  await evaluate(`document.querySelector('${fastSelector}').click(); true`);
+  await waitFor("window.historyPollRequests === 4", 8000, "new visit poll is in flight");
+  await evaluate("window.releaseOldPoll(); true");
+  await sleep(300);
+  const statusAfterOldPoll = await evaluate("window.__personalPageState().status_class");
+  await evaluate("window.releaseCurrentPoll(); true");
+  await sleep(300);
+  const statusAfterCurrentPoll = await evaluate("window.__personalPageState().status_class");
+  check("reopened_case_ignores_old_poll_error", statusAfterOldPoll === "processing",
+        "expected processing; status=" + statusAfterOldPoll);
+  check("reopened_case_accepts_current_poll", statusAfterCurrentPoll === "ok",
+        "expected ok; status=" + statusAfterCurrentPoll);
+  await evaluate("window.fetch = window.__realFetch; true");
+
+  // ---- no follow-up POST while the newly clicked case is still loading ----
+  const pendingSwitch = await evaluate(`(() => {
+    const network = [];
+    const originalFetch = window.fetch;
+    window.fetch = function (request, options) {
+      if (String(request).includes('/followup') && options && options.method === 'POST') {
+        network.push({url: String(request), body: JSON.parse(options.body)});
+        return new Promise(() => {});
+      }
+      return originalFetch.apply(this, arguments);
+    };
+    document.querySelector('${slowSelector}').click();
+    const form = document.getElementById('followup-form');
+    document.getElementById('followup-question').value = '切换加载中立即尝试追问';
+    const button = form.querySelector('[type=submit]');
+    const disabled = button.disabled;
+    button.click();
+    window.fetch = originalFetch;
+    return {network, disabled};
+  })()`);
+  check("no_followup_posts_to_previous_case_while_selection_loads",
+        !pendingSwitch.network.some((post) => post.url.includes(fastCase.case_id)),
+        JSON.stringify(pendingSwitch));
+
   if (screenshotPath) {
     await evaluate(
       "document.getElementById('version-view').scrollIntoView({block: 'start'}); true"
