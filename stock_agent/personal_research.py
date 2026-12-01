@@ -1083,9 +1083,17 @@ def _condition_of(clause: str) -> str:
 
 
 def _condition_core(text: str) -> str:
-    """条件比对去掉括号补充（含1年）与空白，保留期限数字与区间。"""
-    without_parens = re.sub(r"[（(][^）)]*[）)]", "", text)
-    return re.sub(r"\s+", "", without_parens).rstrip("的，,。；;")
+    """条件比对保留括号里的端点（含1年/不含1年），只去空白与尾部标点。"""
+    return re.sub(r"\s+", "", text).rstrip("的，,。；;")
+
+
+_CONDITION_NEGATIONS = ("不满足", "不符合", "不适用", "不包含", "不含", "未满",
+                        "未达到", "不涵盖", "排除", "除外")
+
+
+def _condition_negated(text: str) -> bool:
+    """条件被否定/反转（不含 1 年、不满足该条件仍适用…）时不认证。"""
+    return any(token in text for token in _CONDITION_NEGATIONS)
 
 
 def _trailing_condition_of(prefix: str) -> str:
@@ -1240,9 +1248,11 @@ def _claim_fact_matches(claim: Dict[str, Any], fact: Dict[str, Any]) -> bool:
     fact_condition = str(fact.get("condition") or "")
     if fact_condition == "unknown":
         return False
-    if fact_condition and _condition_core(fact_condition) not in _condition_core(
-            claim["text"]):
-        return False
+    if fact_condition:
+        if _condition_negated(claim["text"]):
+            return False
+        if _condition_core(fact_condition) not in _condition_core(claim["text"]):
+            return False
     if claim["caliber"] and fact["caliber"] != claim["caliber"]:
         return False
     if claim["period"]:
@@ -1306,9 +1316,11 @@ def _metric_fact_candidates(metric: Dict[str, Any],
         fact_condition = str(fact.get("condition") or "")
         if fact_condition == "unknown":
             continue
-        if fact_condition and _condition_core(fact_condition) not in _condition_core(
-                metric_text):
-            continue
+        if fact_condition:
+            if _condition_negated(metric_text):
+                continue
+            if _condition_core(fact_condition) not in _condition_core(metric_text):
+                continue
         if caliber and fact["caliber"] != caliber:
             continue
         if period:

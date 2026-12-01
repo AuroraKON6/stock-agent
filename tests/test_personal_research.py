@@ -884,17 +884,32 @@ class PersonalResearchCaseTests(unittest.TestCase):
                          "实际税负为10%", "citation_ids": ["scope"]},
                 {"text": "境内个人投资者实际税负为10%",
                  "citation_ids": ["scope"]},
+                {"text": "仅持股期限在1个月以上至1年（不含1年）的境内个人"
+                         "投资者实际税负为10%", "citation_ids": ["scope"]},
+                {"text": "不满足持股期限在1个月以上至1年（含1年）条件的"
+                         "境内个人投资者实际税负为10%", "citation_ids": ["scope"]},
             ],
             "counterevidence": [
                 {"text": "境内个人投资者实际税负为10%",
                  "citation_ids": ["scope"]},
+                {"text": "仅持股期限在1个月以上至1年（不含1年）的境内个人"
+                         "投资者实际税负为10%", "citation_ids": ["scope"]},
+                {"text": "不满足持股期限在1个月以上至1年（含1年）条件的"
+                         "境内个人投资者实际税负为10%", "citation_ids": ["scope"]},
             ],
             "citations": [{"id": "scope", "quote": "实际税负为10%"}],
             "metrics": [
-                {"name": "境内个人投资者持股期限在1个月以上至1年实际税负",
-                 "value": 10, "unit": "%", "citation_id": "scope"},
+                {"name": "境内个人投资者持股期限在1个月以上至1年（含1年）"
+                         "实际税负", "value": 10, "unit": "%",
+                 "citation_id": "scope"},
                 {"name": "境内个人投资者实际税负", "value": 10, "unit": "%",
                  "citation_id": "scope"},
+                {"name": "仅持股期限在1个月以上至1年（不含1年）的境内个人"
+                         "投资者实际税负", "value": 10, "unit": "%",
+                 "citation_id": "scope"},
+                {"name": "不满足持股期限在1个月以上至1年（含1年）条件的境内"
+                         "个人投资者实际税负", "value": 10, "unit": "%",
+                 "quote": "实际税负为10%"},
             ],
         }
         condition_case = open_case(
@@ -904,12 +919,15 @@ class PersonalResearchCaseTests(unittest.TestCase):
         condition_result = condition_case["versions"][0]["result"]
         self.assertTrue(condition_result["analysis"][0].endswith(
             "（出处：600900-2026-027-condition.PDF 第3页）"))
-        self.assertTrue(condition_result["analysis"][1].endswith("【待核实】"))
-        self.assertTrue(condition_result["counterevidence"][0].endswith("【待核实】"))
+        for item in condition_result["analysis"][1:]:
+            self.assertTrue(item.endswith("【待核实】"), item)
+        for item in condition_result["counterevidence"]:
+            self.assertTrue(item.endswith("【待核实】"), item)
         self.assertEqual(condition_result["metrics"][0]["value"], 10.0)
         self.assertTrue(condition_result["metrics"][0]["verified"])
-        self.assertIsNone(condition_result["metrics"][1]["value"])
-        self.assertFalse(condition_result["metrics"][1]["verified"])
+        for metric in condition_result["metrics"][1:]:
+            self.assertIsNone(metric["value"], metric)
+            self.assertFalse(metric["verified"], metric)
         # 扫描页隔断第 2→3 页续段时，适用范围不再可靠：保留物理页与提示，
         # 但引用按证据不足处理。
         if _pypdf_available():
