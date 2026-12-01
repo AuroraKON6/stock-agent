@@ -1,0 +1,310 @@
+// Real-Chromium walkthrough for the 8768 personal research page.
+//
+// Zero npm dependencies: launches an installed Chrome/Chromium and drives it
+// over the DevTools protocol. Start the fixture first:
+//
+//   python3 tests/personal_page_fixture_server.py --port 8769 --xss --pending-polls 1
+//   node tests/browser_personal_page_check.mjs --url http://127.0.0.1:8769/
+//
+// The fixture returns one deferred (running) result so this check also proves
+// the 处理中 state and polling path. No model call or document parsing happens.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+
+const args = new Map();
+for (let i = 2; i < process.argv.length; i += 2) {
+  args.set(String(process.argv[i]).replace(/^--/, ""), process.argv[i + 1]);
+}
+const pageUrl = args.get("url") || "http://127.0.0.1:8769/";
+const uploadPath = args.get("upload");
+const screenshotPath = args.get("screenshot");
+const cdpPort = Number(args.get("cdp-port") || 9333);
+
+function findChrome() {
+  const explicit = args.get("chrome") || process.env.CHROME_PATH;
+  if (explicit) return explicit;
+  const candidates = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+  ];
+  const cacheRoot = path.join(os.homedir(), "Library/Caches/ms-playwright");
+  try {
+    for (const name of fs.readdirSync(cacheRoot).filter((entry) => entry.startsWith("chromium-"))) {
+      candidates.push(path.join(
+        cacheRoot, name, "chrome-mac-arm64",
+        "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+      ));
+    }
+  } catch (error) { /* no Playwright cache */ }
+  const found = candidates.find((candidate) => fs.existsSync(candidate));
+  if (!found) {
+    throw new Error("No Chrome/Chromium found. Pass --chrome <path> or set CHROME_PATH.");
+  }
+  return found;
+}
+
+const chrome = findChrome();
+const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "personal-page-chrome-"));
+const child = spawn(chrome, [
+  "--headless=new",
+  "--disable-gpu",
+  "--no-first-run",
+  "--no-default-browser-check",
+  "--disable-extensions",
+  `--remote-debugging-port=${cdpPort}`,
+  `--user-data-dir=${userDataDir}`,
+  "about:blank",
+], { stdio: ["ignore", "ignore", "pipe"] });
+child.stderr.on("data", () => {});
+
+const checks = [];
+function check(name, condition, detail = "") {
+  checks.push({ name, ok: Boolean(condition), detail });
+  console.log(`${condition ? "PASS" : "FAIL"} ${name}${!condition && detail ? " :: " + detail : ""}`);
+}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function json(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url} -> ${response.status}`);
+  return response.json();
+}
+
+async function waitForTarget() {
+  for (let i = 0; i < 100; i += 1) {
+    try {
+      const targets = await json(`http://127.0.0.1:${cdpPort}/json/list`);
+      const target = targets.find((item) => item.type === "page");
+      if (target) return target;
+    } catch (error) { /* still starting */ }
+    await sleep(100);
+  }
+  throw new Error("Chromium DevTools endpoint did not start");
+}
+
+let ws;
+try {
+  const target = await waitForTarget();
+  ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = reject;
+  });
+  let nextId = 0;
+  const pending = new Map();
+  ws.onmessage = (event) => {
+    const message = JSON.parse(event.data);
+    if (!message.id || !pending.has(message.id)) return;
+    const { resolve, reject } = pending.get(message.id);
+    pending.delete(message.id);
+    if (message.error) reject(new Error(JSON.stringify(message.error)));
+    else resolve(message.result);
+  };
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = ++nextId;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+
+  const evaluate = async (expression) => {
+    const result = await send("Runtime.evaluate", {
+      expression, returnByValue: true, awaitPromise: true, userGesture: true,
+    });
+    if (result.exceptionDetails) {
+      throw new Error("page evaluate failed: " + JSON.stringify(result.exceptionDetails));
+    }
+    return result.result.value;
+  };
+  const waitFor = async (expression, timeoutMs = 20000, label = expression) => {
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+      let value;
+      try { value = await evaluate(expression); } catch (error) { value = false; }
+      if (value) return value;
+      await sleep(200);
+    }
+    throw new Error("timeout waiting for: " + label);
+  };
+
+  await send("Page.navigate", { url: pageUrl });
+  await waitFor("document.readyState === 'complete'", 10000, "initial load");
+  await waitFor("!!window.__personalPageState", 10000, "personal page JS");
+
+  // ---- first question + upload -------------------------------------------
+  const uploadName = uploadPath ? path.basename(uploadPath) : "公告 2026.html";
+  const uploadContent = uploadPath
+    ? fs.readFileSync(uploadPath, "utf8")
+    : "<html><body><p>2026 年半年度报告：营业收入同比增长 12.3%。</p>" +
+      "<script>window.__uploadedPwned=1</script></body></html>";
+  const selectedName = await evaluate(`(() => {
+    const symbol = document.getElementById('symbol');
+    symbol.value = '600519';
+    symbol.dispatchEvent(new Event('input', {bubbles: true}));
+    const question = document.getElementById('question');
+    question.value = '这份公告对公司的经营和现金流意味着什么？';
+    question.dispatchEvent(new Event('input', {bubbles: true}));
+    const input = document.getElementById('file');
+    const file = new File([${JSON.stringify(uploadContent)}], ${JSON.stringify(uploadName)},
+                          {type: 'text/html'});
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change', {bubbles: true}));
+    return input.files.length + ':' + input.files[0].name;
+  })()`);
+  check("browser_file_input_has_chinese_name", selectedName === `1:${uploadName}`, selectedName);
+  await evaluate("document.getElementById('new-form').requestSubmit(); true");
+
+  // The fixture defers the first result: the page must show 处理中, then poll.
+  await waitFor("window.__personalPageState().versions.length >= 1", 15000, "first version");
+  await sleep(300);
+  const processing = await evaluate(`(() => {
+    const status = document.getElementById('status');
+    return {text: status.textContent, cls: status.className,
+            versionStatus: (window.__personalPageState().versions[0] || {}).status};
+  })()`);
+  check("processing_state_visible_before_model_returns",
+        /处理中/.test(processing.text) && processing.cls.includes("processing") &&
+        ["running", "queued", "processing"].includes(processing.versionStatus),
+        JSON.stringify(processing));
+  await waitFor(
+    "(() => { const s = window.__personalPageState();" +
+    " return s.versions.length >= 1 && s.status_class === 'ok'; })()",
+    20000, "first version completed via polling"
+  );
+
+  const first = await evaluate(`(() => ({
+    state: window.__personalPageState(),
+    text: document.getElementById('case-panel').innerText,
+    citations: Array.from(document.querySelectorAll('.citation')).map((node) => node.innerText),
+    badges: document.querySelectorAll('.badge.verify').length,
+    missing: Array.from(document.querySelectorAll('.missing')).map((node) => node.innerText),
+    tabs: Array.from(document.querySelectorAll('.version-tab')).map((node) => ({
+      text: node.innerText, selected: node.classList.contains('selected'),
+      taskId: node.getAttribute('data-task-id')
+    })),
+    pwnedStub: window.__stubPwned === undefined ? null : window.__stubPwned,
+    pwnedUpload: window.__uploadedPwned === undefined ? null : window.__uploadedPwned,
+    injectedScripts: Array.from(document.querySelectorAll('script'))
+      .filter((node) => /__stubPwned|__uploadedPwned/.test(node.textContent || '')).length,
+    badImages: document.querySelectorAll('img[src="x"]').length
+  }))()`);
+  check("first_version_selected",
+        first.state.selected_index === 0 && first.tabs.length === 1 && first.tabs[0].selected,
+        JSON.stringify(first.tabs));
+  check("original_upload_name_displayed", first.text.includes(uploadName), first.text.slice(0, 400));
+  check("analysis_displayed", first.text.includes("公告披露营收同比增长 12.3%。"));
+  check("counterevidence_displayed", first.text.includes("应收账款周转天数"));
+  check("per_claim_citations_displayed",
+        first.citations.some((text) => text.includes(uploadName) && text.includes("第 2 页") &&
+                                         text.includes("营业收入")) &&
+        first.citations.some((text) => text.includes("第 3 段") &&
+                                         text.includes("现金流量净额")),
+        JSON.stringify(first.citations));
+  check("pending_verification_displayed",
+        first.badges >= 1 && first.text.includes("毛利率变动的具体原因"));
+  check("null_metric_displayed",
+        first.missing.some((text) => text.includes("null（缺失）")),
+        JSON.stringify(first.missing));
+  check("originals_never_execute_html_or_pdf",
+        first.pwnedStub === null && first.pwnedUpload === null &&
+        first.injectedScripts === 0 && first.badImages === 0,
+        JSON.stringify({ pwnedStub: first.pwnedStub, pwnedUpload: first.pwnedUpload,
+                         injectedScripts: first.injectedScripts, badImages: first.badImages }));
+
+  // ---- follow-up ---------------------------------------------------------
+  await evaluate(`(() => {
+    const input = document.getElementById('followup-question');
+    input.value = '应收账款上升的原因是什么？';
+    input.dispatchEvent(new Event('input', {bubbles: true}));
+    document.getElementById('followup-form').requestSubmit();
+    return true;
+  })()`);
+  await waitFor("window.__personalPageState().versions.length >= 2", 20000, "second version");
+  await waitFor(
+    "(() => { const s = window.__personalPageState();" +
+    " return s.versions.length >= 2 && s.status_class === 'ok'; })()",
+    20000, "second version complete"
+  );
+  const second = await evaluate(`(() => ({
+    state: window.__personalPageState(),
+    text: document.getElementById('case-panel').innerText,
+    tabs: Array.from(document.querySelectorAll('.version-tab')).map((node) => ({
+      text: node.innerText, selected: node.classList.contains('selected')
+    }))
+  }))()`);
+  check("followup_added_version_and_selected_latest",
+        second.state.versions.length === 2 && second.state.selected_index === 1 &&
+        second.tabs.length === 2 && second.tabs[1].selected,
+        JSON.stringify(second.tabs));
+  check("followup_analysis_visible", second.text.includes("账期调整"));
+  check("followup_parent_is_previous_version",
+        second.state.versions[1].parent_task_id === second.state.versions[0].task_id,
+        JSON.stringify(second.state.versions));
+
+  // ---- select the earlier version ---------------------------------------
+  await evaluate("document.querySelectorAll('.version-tab')[0].click(); true");
+  await sleep(200);
+  const earlier = await evaluate(`(() => ({
+    state: window.__personalPageState(),
+    text: document.getElementById('case-panel').innerText,
+    tabs: Array.from(document.querySelectorAll('.version-tab')).map((node) => ({
+      text: node.innerText, selected: node.classList.contains('selected')
+    })),
+    parentText: document.getElementById('followup-parent').textContent
+  }))()`);
+  check("earlier_version_selected_clearly",
+        earlier.state.selected_index === 0 && earlier.tabs[0].selected && !earlier.tabs[1].selected,
+        JSON.stringify(earlier.tabs));
+  check("earlier_version_content_restored",
+        earlier.text.includes("公告披露营收同比增长 12.3%。") &&
+        !earlier.text.includes("账期调整"),
+        earlier.text.slice(0, 500));
+  check("followup_targets_selected_version",
+        earlier.parentText.includes(earlier.state.versions[0].task_id), earlier.parentText);
+
+  // ---- reopen the case from history -------------------------------------
+  await send("Page.reload");
+  await waitFor("document.readyState === 'complete' && !!window.__personalPageState", 10000, "reload");
+  await waitFor("document.querySelectorAll('.case-link').length >= 1", 10000, "history entry");
+  await evaluate("document.querySelector('.case-link').click(); true");
+  await waitFor("window.__personalPageState().versions.length >= 2", 15000, "reopened case");
+  const reopened = await evaluate(`(() => ({
+    state: window.__personalPageState(),
+    text: document.getElementById('case-panel').innerText,
+    tabs: Array.from(document.querySelectorAll('.version-tab')).map((node) => ({
+      text: node.innerText, selected: node.classList.contains('selected')
+    }))
+  }))()`);
+  check("reopen_from_history_shows_both_versions",
+        reopened.state.versions.length === 2 && reopened.tabs.length === 2 &&
+        reopened.state.selected_index === 1,
+        JSON.stringify(reopened.tabs));
+  check("reopen_shows_selected_version_and_original",
+        reopened.text.includes(uploadName) && reopened.text.includes("账期调整"));
+
+  if (screenshotPath) {
+    await evaluate(
+      "document.getElementById('version-view').scrollIntoView({block: 'start'}); true"
+    );
+    await sleep(500);
+    const shot = await send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(screenshotPath, Buffer.from(shot.data, "base64"));
+    console.log("screenshot: " + screenshotPath);
+  }
+} finally {
+  try { if (ws) ws.close(); } catch (error) { /* already closed */ }
+  child.kill("SIGTERM");
+  await sleep(300);
+  try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch (error) { /* best effort */ }
+}
+
+const failed = checks.filter((item) => !item.ok);
+console.log(`\n${checks.length - failed.length}/${checks.length} browser checks passed`);
+process.exit(failed.length ? 1 : 0);

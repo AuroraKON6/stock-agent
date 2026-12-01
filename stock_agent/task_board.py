@@ -635,7 +635,10 @@ def create_task_board_server(store: TaskStore, host: str = "127.0.0.1", port: in
                              sse_max_seconds: Optional[int] = None,
                              sse_keepalive_seconds: Optional[float] = None,
                              session_store: Optional[Any] = None,
-                             login_authenticator: Optional[Any] = None) -> ThreadingHTTPServer:
+                             login_authenticator: Optional[Any] = None,
+                             personal_mode: Optional[bool] = None,
+                             personal_research_module: Optional[Any] = None,
+                             personal_store_factory: Optional[Any] = None) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer((host, port), _TaskBoardHandler)
     server.task_store = store
     server.csrf_token = secrets.token_urlsafe(32)
@@ -651,6 +654,16 @@ def create_task_board_server(store: TaskStore, host: str = "127.0.0.1", port: in
     # (rollback); production attaches the store + a provider authenticator.
     server.session_store = session_store
     server.login_authenticator = login_authenticator
+    # Stage-1 personal page: explicit opt-in. The mode only changes GET /
+    # and adds personal routes; every pre-existing route keeps its behavior.
+    from .personal_page import personal_mode_enabled
+
+    server.personal_mode = (
+        personal_mode_enabled(config) if personal_mode is None else bool(personal_mode)
+    )
+    # Same-signature stub seam for offline browser/HTTP verification.
+    server.personal_research_module = personal_research_module
+    server.personal_store_factory = personal_store_factory
     return server
 
 
@@ -661,12 +674,15 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
         return
 
     def _send(self, code: int, body: bytes, content_type: str, *,
-              set_cookie: str = "") -> None:
+              set_cookie: str = "",
+              extra_headers: Optional[Dict[str, str]] = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         if set_cookie:
             self.send_header("Set-Cookie", set_cookie)
+        for name, value in (extra_headers or {}).items():
+            self.send_header(str(name), str(value))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
@@ -830,6 +846,311 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    # ---- stage-1 personal page (web/HTTP only; entry is a stub seam) ----
+    def _personal_enabled(self) -> bool:
+        return bool(getattr(self.server, "personal_mode", False))
+
+    def _personal_module(self) -> Any:
+        module = getattr(self.server, "personal_research_module", None)
+        if module is not None:
+            return module
+        try:
+            from . import personal_research
+
+            return personal_research
+        except Exception:
+            from .personal_page import PersonalPageError
+
+            raise PersonalPageError(
+                "研究入口尚未就绪（personal_research 不可用），请稍后重试。",
+                code="unavailable",
+            )
+
+    def _personal_store(self) -> Any:
+        """Return ``(store, owned)`` for a dedicated personal connection.
+
+        The board serializes its own store on ``board_lock``; personal calls can
+        block on a model request and therefore must not hold that lock. SQLite
+        WAL plus the store's BEGIN IMMEDIATE + busy timeout keep the two
+        connections ordered. A test may inject a factory; only stores we open
+        here are closed here.
+        """
+        factory = getattr(self.server, "personal_store_factory", None)
+        if factory is not None:
+            return factory(), False
+        return TaskStore(self.server.task_store.db_path), True
+
+    def _personal_csrf_ok(self) -> bool:
+        expected = str(self.server.csrf_token)
+        supplied = str(self.headers.get("X-Task-Board-CSRF", ""))
+        if supplied and expected and hmac.compare_digest(supplied, expected):
+            return True
+        self._send_json(
+            403,
+            {
+                "status": "error",
+                "error": {
+                    "code": "csrf",
+                    "message": "页面校验失败，请刷新页面后重试。",
+                    "retryable": True,
+                },
+            },
+        )
+        return False
+
+    def _send_personal_error(self, exc: BaseException) -> None:
+        from .personal_page import classify_error
+
+        code, status, message, retryable = classify_error(exc)
+        self._send_json(
+            status,
+            {
+                "status": "error",
+                "error": {"code": code, "message": message, "retryable": retryable},
+            },
+        )
+
+    def _send_personal_page(self) -> None:
+        from .personal_page import render_personal_page
+
+        page = render_personal_page(str(self.server.csrf_token), self.server.board_config)
+        self._send(
+            200,
+            page.encode("utf-8"),
+            "text/html; charset=utf-8",
+            extra_headers={
+                "Content-Security-Policy": (
+                    "default-src 'none'; style-src 'unsafe-inline'; "
+                    "script-src 'unsafe-inline'; connect-src 'self'; "
+                    "img-src 'self' data:; form-action 'self'; "
+                    "frame-ancestors 'none'; base-uri 'none'"
+                ),
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+
+    def _personal_case_id(self, path: str, suffix: str = "") -> str:
+        from urllib.parse import unquote
+
+        prefix = "/api/v1/personal/cases/"
+        remainder = path[len(prefix):]
+        if suffix:
+            if not remainder.endswith(suffix):
+                return ""
+            remainder = remainder[: -len(suffix)]
+        case_id = unquote(remainder)
+        if not case_id or "/" in case_id:
+            return ""
+        return case_id
+
+    def _handle_personal_list(self) -> None:
+        if not self._personal_enabled():
+            self._send_json(404, {"status": "error", "error": {
+                "code": "not_found", "message": "个人模式未启用。", "retryable": False}})
+            return
+        from .personal_page import normalize_case_list, personal_limits
+
+        store = None
+        owned = False
+        try:
+            module = self._personal_module()
+            store, owned = self._personal_store()
+            payload = module.list_cases(store)
+            self._send_json(200, {
+                "status": "ok",
+                "personal_mode": True,
+                "cases": normalize_case_list(payload),
+                "limits": personal_limits(self.server.board_config),
+            })
+        except Exception as exc:  # readable projection; no traceback to the page
+            self._send_personal_error(exc)
+        finally:
+            if owned and store is not None:
+                store.close()
+
+    def _handle_personal_detail(self, case_id: str) -> None:
+        if not self._personal_enabled():
+            self._send_json(404, {"status": "error", "error": {
+                "code": "not_found", "message": "个人模式未启用。", "retryable": False}})
+            return
+        from .personal_page import PersonalPageError, normalize_case_detail
+
+        store = None
+        owned = False
+        try:
+            module = self._personal_module()
+            store, owned = self._personal_store()
+            payload = module.get_case(store, case_id=case_id)
+            detail = normalize_case_detail(payload)
+            if detail is None:
+                raise PersonalPageError("案件不存在。", code="not_found")
+            self._send_json(200, {"status": "ok", "case": detail})
+        except KeyError:
+            self._send_personal_error(PersonalPageError("案件不存在。", code="not_found"))
+        except Exception as exc:
+            self._send_personal_error(exc)
+        finally:
+            if owned and store is not None:
+                store.close()
+
+    def _handle_personal_create(self) -> None:
+        if not self._personal_enabled():
+            self._send_json(404, {"status": "error", "error": {
+                "code": "not_found", "message": "个人模式未启用。", "retryable": False}})
+            return
+        if not self._personal_csrf_ok():
+            return
+        from .personal_page import (
+            MAX_MULTIPART_OVERHEAD,
+            MAX_QUESTION_CHARS,
+            MAX_SYMBOL_CHARS,
+            PersonalPageError,
+            normalize_case_detail,
+            parse_multipart_form,
+            personal_limits,
+            sanitize_filename,
+            validate_document,
+        )
+
+        limits = personal_limits(self.server.board_config)
+        max_upload = int(limits["max_upload_bytes"])
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            self._send_personal_error(
+                PersonalPageError("上传内容为空，请重新选择文件。", code="invalid_request")
+            )
+            return
+        if length > max_upload + MAX_MULTIPART_OVERHEAD:
+            self._send_personal_error(
+                PersonalPageError(
+                    "上传内容超过 {0} MB 上限。".format(limits["max_upload_mb"]),
+                    code="file_validation",
+                    http_status=413,
+                )
+            )
+            return
+        body = self.rfile.read(length)
+        store = None
+        owned = False
+        try:
+            fields, upload = parse_multipart_form(
+                self.headers.get("Content-Type", ""), body
+            )
+            symbol = str(fields.get("symbol") or "").strip()
+            question = str(fields.get("question") or "").strip()
+            if not symbol:
+                raise PersonalPageError("请填写股票代码。", code="invalid_request")
+            if len(symbol) > MAX_SYMBOL_CHARS:
+                raise PersonalPageError("股票代码过长。", code="invalid_request")
+            if not question:
+                raise PersonalPageError("请填写研究问题。", code="invalid_request")
+            if len(question) > MAX_QUESTION_CHARS:
+                raise PersonalPageError(
+                    "研究问题超过 {0} 字上限。".format(MAX_QUESTION_CHARS),
+                    code="invalid_request",
+                )
+            if upload is None:
+                raise PersonalPageError(
+                    "请选择 HTML 或 PDF 公告原件。", code="file_validation"
+                )
+            _field, raw_filename, content_type, document = upload
+            filename = sanitize_filename(raw_filename)
+            validate_document(
+                filename, content_type, document, max_bytes=max_upload
+            )
+            module = self._personal_module()
+            store, owned = self._personal_store()
+            payload = module.open_case(
+                store,
+                config=self.server.board_config,
+                symbol=symbol,
+                question=question,
+                filename=filename,
+                document=document,
+            )
+            detail = normalize_case_detail(payload)
+            if detail is None:
+                raise PersonalPageError(
+                    "研究入口没有返回案件。", code="unavailable"
+                )
+            self._send_json(200, {"status": "ok", "case": detail})
+        except Exception as exc:
+            self._send_personal_error(exc)
+        finally:
+            if owned and store is not None:
+                store.close()
+
+    def _handle_personal_followup(self, case_id: str) -> None:
+        if not self._personal_enabled():
+            self._send_json(404, {"status": "error", "error": {
+                "code": "not_found", "message": "个人模式未启用。", "retryable": False}})
+            return
+        if not self._personal_csrf_ok():
+            return
+        from .personal_page import (
+            MAX_QUESTION_CHARS,
+            PersonalPageError,
+            normalize_case_detail,
+        )
+
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 65536:
+            self._send_personal_error(
+                PersonalPageError("追问内容为空或过大。", code="invalid_request")
+            )
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_personal_error(
+                PersonalPageError("追问请求必须是有效的 JSON。", code="invalid_request")
+            )
+            return
+        if not isinstance(body, dict):
+            self._send_personal_error(
+                PersonalPageError("追问请求必须是 JSON 对象。", code="invalid_request")
+            )
+            return
+        question = str(body.get("question") or "").strip()
+        if not question:
+            self._send_personal_error(
+                PersonalPageError("请填写追问内容。", code="invalid_request")
+            )
+            return
+        if len(question) > MAX_QUESTION_CHARS:
+            self._send_personal_error(
+                PersonalPageError(
+                    "追问内容超过 {0} 字上限。".format(MAX_QUESTION_CHARS),
+                    code="invalid_request",
+                )
+            )
+            return
+        parent_task_id = str(body.get("parent_task_id") or "").strip() or None
+        store = None
+        owned = False
+        try:
+            module = self._personal_module()
+            store, owned = self._personal_store()
+            payload = module.follow_up(
+                store,
+                config=self.server.board_config,
+                case_id=case_id,
+                question=question,
+                parent_task_id=parent_task_id,
+            )
+            detail = normalize_case_detail(payload)
+            if detail is None:
+                raise PersonalPageError("案件不存在。", code="not_found")
+            self._send_json(200, {"status": "ok", "case": detail})
+        except KeyError:
+            self._send_personal_error(PersonalPageError("案件不存在。", code="not_found"))
+        except Exception as exc:
+            self._send_personal_error(exc)
+        finally:
+            if owned and store is not None:
+                store.close()
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if not self._valid_loopback():
@@ -902,6 +1223,17 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
                     return
             self._send_json(200, payload)
             return
+        if parsed.path == "/api/v1/personal/cases":
+            self._handle_personal_list()
+            return
+        if parsed.path.startswith("/api/v1/personal/cases/"):
+            case_id = self._personal_case_id(parsed.path)
+            if not case_id:
+                self._send_json(404, {"status": "error", "error": {
+                    "code": "not_found", "message": "案件不存在。", "retryable": False}})
+                return
+            self._handle_personal_detail(case_id)
+            return
         if parsed.path.startswith("/api/v1/tasks/"):
             task_id = parsed.path[len("/api/v1/tasks/"):]
             from .task_detail import task_detail
@@ -917,7 +1249,23 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/v1/events":
             self._stream_events()
             return
+        if parsed.path == "/board":
+            # The classic board keeps its old rendering in both modes.
+            with self.server.board_lock:
+                state = _board_state(store, self.server.board_config)
+            self._send(200, _render_html(state, str(self.server.csrf_token)).encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if parsed.path == "/personal":
+            if self._personal_enabled():
+                self._send_personal_page()
+            else:
+                self._send_json(404, {"status": "error", "error": {
+                    "code": "not_found", "message": "个人模式未启用。", "retryable": False}})
+            return
         if parsed.path == "/":
+            if self._personal_enabled():
+                self._send_personal_page()
+                return
             with self.server.board_lock:
                 state = _board_state(store, self.server.board_config)
             self._send(200, _render_html(state, str(self.server.csrf_token)).encode("utf-8"), "text/html; charset=utf-8")
@@ -1005,6 +1353,18 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/v1/workspace/rerun":
             self._handle_workspace("rerun")
+            return
+        # ---- stage-1 personal page routes (loopback only, no login) ----
+        if parsed.path == "/api/v1/personal/cases":
+            self._handle_personal_create()
+            return
+        if parsed.path.startswith("/api/v1/personal/cases/"):
+            case_id = self._personal_case_id(parsed.path, suffix="/followup")
+            if not case_id:
+                self._send_json(404, {"status": "error", "error": {
+                    "code": "not_found", "message": "案件不存在。", "retryable": False}})
+                return
+            self._handle_personal_followup(case_id)
             return
         if parsed.path != "/api/v1/human-responses":
             self._send_json(404, {"error": "not found"})
@@ -1101,13 +1461,22 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
         })
 
 
-def serve_task_board(config: Dict[str, Any], host: str = "127.0.0.1", port: int = 8768) -> None:
+def serve_task_board(config: Dict[str, Any], host: str = "127.0.0.1", port: int = 8768,
+                     *, personal_mode: Optional[bool] = None) -> None:
     db_path = project_path(
         str((config.get("task_runtime") or {}).get("db_path") or "data/task_runtime/tasks.sqlite3")
     )
     store = TaskStore(db_path)
-    server = create_task_board_server(store, host=host, port=port, config=config)
-    print("task board: http://{0}:{1}/".format(host, port))
+    server = create_task_board_server(store, host=host, port=port, config=config,
+                                      personal_mode=personal_mode)
+    resolved = bool(getattr(server, "personal_mode", False))
+    print(
+        "{0}: http://{1}:{2}/".format(
+            "personal research" if resolved else "task board", host, port
+        )
+    )
+    if resolved:
+        print("classic board: http://{0}:{1}/board".format(host, port))
     try:
         server.serve_forever()
     finally:
@@ -1120,10 +1489,20 @@ def main() -> None:
     parser.add_argument("--config", default="config/watchlist.local.json")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8768)
+    parser.add_argument(
+        "--personal",
+        action="store_true",
+        help="显式启用个人研究页（也可在配置中设置 personal_research.enabled=true）",
+    )
     args = parser.parse_args()
     from .config import load_config
 
-    serve_task_board(load_config(args.config), host=args.host, port=args.port)
+    serve_task_board(
+        load_config(args.config),
+        host=args.host,
+        port=args.port,
+        personal_mode=True if args.personal else None,
+    )
 
 
 if __name__ == "__main__":
