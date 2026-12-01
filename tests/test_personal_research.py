@@ -877,6 +877,76 @@ class PersonalResearchCaseTests(unittest.TestCase):
         for metric in cross_result["metrics"]:
             self.assertIsNone(metric["value"], metric)
             self.assertFalse(metric["verified"], metric)
+        # 同一条 10% 事实：带足持股期限条件的正例通过，缺条件仍是待核实。
+        condition_payload = {
+            "analysis": [
+                {"text": "持股期限在1个月以上至1年（含1年）的境内个人投资者"
+                         "实际税负为10%", "citation_ids": ["scope"]},
+                {"text": "境内个人投资者实际税负为10%",
+                 "citation_ids": ["scope"]},
+            ],
+            "counterevidence": [
+                {"text": "境内个人投资者实际税负为10%",
+                 "citation_ids": ["scope"]},
+            ],
+            "citations": [{"id": "scope", "quote": "实际税负为10%"}],
+            "metrics": [
+                {"name": "境内个人投资者持股期限在1个月以上至1年实际税负",
+                 "value": 10, "unit": "%", "citation_id": "scope"},
+                {"name": "境内个人投资者实际税负", "value": 10, "unit": "%",
+                 "citation_id": "scope"},
+            ],
+        }
+        condition_case = open_case(
+            self.store, config=self.config(FakeClient([condition_payload])),
+            symbol="600900", question="持股期限条件",
+            filename="600900-2026-027-condition.PDF", document=data)
+        condition_result = condition_case["versions"][0]["result"]
+        self.assertTrue(condition_result["analysis"][0].endswith(
+            "（出处：600900-2026-027-condition.PDF 第3页）"))
+        self.assertTrue(condition_result["analysis"][1].endswith("【待核实】"))
+        self.assertTrue(condition_result["counterevidence"][0].endswith("【待核实】"))
+        self.assertEqual(condition_result["metrics"][0]["value"], 10.0)
+        self.assertTrue(condition_result["metrics"][0]["verified"])
+        self.assertIsNone(condition_result["metrics"][1]["value"])
+        self.assertFalse(condition_result["metrics"][1]["verified"])
+        # 扫描页隔断第 2→3 页续段时，适用范围不再可靠：保留物理页与提示，
+        # 但引用按证据不足处理。
+        if _pypdf_available():
+            from pypdf import PdfReader, PdfWriter
+            from pypdf.generic import DecodedStreamObject, NameObject
+
+            reader = PdfReader(io.BytesIO(data), strict=True)
+            writer = PdfWriter()
+            for index in range(2):
+                writer.add_page(reader.pages[index])
+            scan = writer.add_blank_page(width=595, height=842)
+            contents = DecodedStreamObject()
+            contents.set_data(b"q 200 0 0 200 50 50 cm BI /W 1 /H 1 /BPC 8 "
+                              b"/CS /G /F /AHx ID 00> EI Q")
+            scan[NameObject("/Contents")] = writer._add_object(contents)
+            for index in range(2, len(reader.pages)):
+                writer.add_page(reader.pages[index])
+            output = io.BytesIO()
+            writer.write(output)
+            interrupted = output.getvalue()
+            interrupted_case = open_case(
+                self.store, config=self.config(FakeClient([cross_payload])),
+                symbol="600900", question="扫描页隔断",
+                filename="inserted-scan.pdf", document=interrupted)
+            interrupted_document = interrupted_case["document"]
+            self.assertEqual(interrupted_document["unreadable_pages"], [3])
+            interrupted_result = interrupted_case["versions"][0]["result"]
+            interrupted_citation = interrupted_result["citations"][0]
+            self.assertEqual(interrupted_citation["locator"]["number"], 4)
+            self.assertEqual(interrupted_citation["applicability_subject"],
+                             "unknown")
+            self.assertTrue(interrupted_result["analysis"][0].endswith("【待核实】"))
+            self.assertTrue(interrupted_result["counterevidence"][0].endswith(
+                "【待核实】"))
+            for metric in interrupted_result["metrics"]:
+                self.assertIsNone(metric["value"], metric)
+                self.assertFalse(metric["verified"], metric)
 
     def test_quota_rejects_second_call_and_client_is_called_once(self):
         client = FakeClient([html_payload()])

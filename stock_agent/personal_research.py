@@ -354,7 +354,7 @@ def _parse_document(document: bytes) -> Dict[str, Any]:
     if fmt == "pdf":
         pages = parsed.get("pages") or []
         page_count = int(parsed.get("page_count") or len(pages))
-        leading_subjects = _leading_subjects(pages)
+        leading_subjects, leading_conditions = _leading_contexts(pages)
         segments: List[Dict[str, Any]] = []
         for page in pages:
             text = str(page.get("text") or "")
@@ -365,7 +365,9 @@ def _parse_document(document: bytes) -> Dict[str, Any]:
             segments.append({"kind": "pdf_page", "number": number, "text": text,
                              "text_incomplete": bool(
                                  page.get("text_incomplete")),
-                             "leading_subject": leading_subjects.get(number, "")})
+                             "leading_subject": leading_subjects.get(number, ""),
+                             "leading_condition": leading_conditions.get(
+                                 number, "")})
         if not segments:
             raise PersonalResearchError("PDF 文本层没有可用文字")
         segment_kind = "pdf_page"
@@ -951,7 +953,10 @@ def _qualifier_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]
 
 def _claim_supported(text: str,
                      evidence: List[Dict[str, str]]) -> Tuple[bool, str]:
-    evidence_texts = [item["text"] for item in evidence]
+    # 适用范围条件（可能来自上一页/前一小节）也是引文证据的一部分：
+    # 结论里的期限数字（如 1 个月、1 年）由它支撑。
+    evidence_texts = ["{0} {1}".format(item["text"], item.get("condition") or "")
+                      for item in evidence]
     for check in (_keyword_support, _numbers_support, _units_support,
                   _qualifier_support):
         ok, reason = check(text, evidence_texts)
@@ -1062,29 +1067,82 @@ def _trailing_subject_of(prefix: str) -> str:
     return subject
 
 
+def _condition_of(clause: str) -> str:
+    """提取持股期限/适用条件短语；没有条件词时为空。"""
+    stripped = clause.strip()
+    if not stripped or ("持股期限" not in stripped and "条件" not in stripped):
+        return ""
+    text = stripped
+    for separator in ("：", ":"):
+        if separator in text:
+            text = text.rsplit(separator, 1)[1]
+    text = text.strip().rstrip("，,。；;").rstrip("的").strip()
+    if "持股期限" not in text and "条件" not in text:
+        return ""
+    return text
+
+
+def _condition_core(text: str) -> str:
+    """条件比对去掉括号补充（含1年）与空白，保留期限数字与区间。"""
+    without_parens = re.sub(r"[（(][^）)]*[）)]", "", text)
+    return re.sub(r"\s+", "", without_parens).rstrip("的，,。；;")
+
+
+def _trailing_condition_of(prefix: str) -> str:
+    """同页引文之前、且在最近一次主体小节声明之后的条件。"""
+    clauses = re.split(r"[，。；\n！？、]", prefix)
+    last_scope = -1
+    for index, clause in enumerate(clauses):
+        if _sets_subject_scope(clause):
+            last_scope = index
+    condition = ""
+    for clause in clauses[last_scope + 1:]:
+        value = _condition_of(clause)
+        if value:
+            condition = value
+    return condition
+
+
 _PAGE_CONTINUATION_TERMINALS = ("。", "！", "？", "；", "!", "?", ";", ".")
 
 
-def _leading_subjects(pages: List[Dict[str, Any]]) -> Dict[int, str]:
-    """按物理页顺序传递跨页续段的主体。
+def _leading_contexts(pages: List[Dict[str, Any]]) -> Tuple[Dict[int, str],
+                                                           Dict[int, str]]:
+    """按物理页顺序传递跨页续段的主体与条件。
 
-    只有上一页末尾没有句末标点（句子被分页截断）时，才把上一页最后确定的
-    小节主体带到下一页；扫描页/空页会中断连续性，不做猜测。
+    上一页末尾无句末标点时视为句子被分页截断，把最后确定的主体/条件带到
+    下一页；扫描页/空页会中断连续段，下一页记 ``unknown``（无法确认范围），
+    不做猜测。
     """
-    leading: Dict[int, str] = {}
-    carried = ""
+    subjects: Dict[int, str] = {}
+    conditions: Dict[int, str] = {}
+    carried_subject = ""
+    carried_condition = ""
     previous = ""
+    interrupted = False
     for page in pages:
         number = int(page.get("page") or 0)
         page_text = str(page.get("text") or "")
-        previous_tail = previous.rstrip()
-        continuation = (bool(previous_tail)
-                        and not previous_tail.endswith(_PAGE_CONTINUATION_TERMINALS))
-        leading[number] = carried if continuation else ""
-        own = _trailing_subject_of(page_text)
-        carried = own or (carried if continuation else "")
+        if not page_text.strip():
+            interrupted = True
+            previous = page_text
+            continue
+        if interrupted:
+            subjects[number] = "unknown" if carried_subject else ""
+            conditions[number] = "unknown" if carried_condition else ""
+            interrupted = False
+        else:
+            previous_tail = previous.rstrip()
+            continuation = (bool(previous_tail) and not previous_tail.endswith(
+                _PAGE_CONTINUATION_TERMINALS))
+            subjects[number] = carried_subject if continuation else ""
+            conditions[number] = carried_condition if continuation else ""
+        own_subject = _trailing_subject_of(page_text)
+        own_condition = _trailing_condition_of(page_text)
+        carried_subject = own_subject or carried_subject
+        carried_condition = own_condition or carried_condition
         previous = page_text
-    return leading
+    return subjects, conditions
 
 
 def _clause_fact(clause: str) -> Optional[Dict[str, Any]]:
@@ -1127,27 +1185,36 @@ def _clause_fact(clause: str) -> Optional[Dict[str, Any]]:
             return None
     with_unit = [number for number in candidates if number["unit"]]
     chosen = with_unit[0] if with_unit else candidates[0]
-    return {"subject": subject, "period": period, "caliber": caliber,
+    return {"subject": subject, "condition": _condition_of(clause),
+            "period": period, "caliber": caliber,
             "value": chosen["value"], "unit": chosen["unit"], "text": clause}
 
 
 def _text_facts(text: str, *, carry_subject: bool = False,
-                default_subject: str = "") -> List[Dict[str, Any]]:
-    """抽事实；长段落里主体在节标题、金额在后续句时按顺序继承主体。
+                default_subject: str = "", carry_condition: bool = False,
+                default_condition: str = "") -> List[Dict[str, Any]]:
+    """抽事实；长段落里主体与条件在节标题/条件句后按顺序继承。
 
-    ``default_subject`` 是引文在原文中的位置已确定的小节主体（例如只截取
-    QFII 小节里的金额句时，引文本身不再带「QFII」字样）。
+    ``default_subject`` / ``default_condition`` 是引文位置已确定的小节范围
+    （例如只截取 QFII 小节或跨页续段里的金额句）。
     """
     facts: List[Dict[str, Any]] = []
     current_subject = default_subject
+    current_condition = default_condition
     for clause in re.split(r"[，。；\n！？、]", text):
         if _sets_subject_scope(clause):
             current_subject = _subject_of(clause)
+            current_condition = ""  # 新小节不继承上一节的持股条件
+        condition = _condition_of(clause)
+        if condition:
+            current_condition = condition
         fact = _clause_fact(clause)
         if fact is None:
             continue
         if not fact["subject"] and carry_subject:
             fact["subject"] = current_subject
+        if not fact["condition"] and carry_condition:
+            fact["condition"] = current_condition
         facts.append(fact)
     return facts
 
@@ -1161,12 +1228,20 @@ def _claim_fact_matches(claim: Dict[str, Any], fact: Dict[str, Any]) -> bool:
         return False
     claim_subject = _subject_of(claim["text"])
     fact_subject = str(fact.get("subject") or "")
+    if fact_subject == "unknown":
+        return False
     if fact_subject:
         # 限定主体的证据只能支持同一主体；省略或扩大主体的结论不予认证。
         if claim_subject != fact_subject:
             return False
     elif claim_subject:
         # 结论声称了主体，但证据没有适用范围，无法确认。
+        return False
+    fact_condition = str(fact.get("condition") or "")
+    if fact_condition == "unknown":
+        return False
+    if fact_condition and _condition_core(fact_condition) not in _condition_core(
+            claim["text"]):
         return False
     if claim["caliber"] and fact["caliber"] != claim["caliber"]:
         return False
@@ -1195,7 +1270,9 @@ def _facts_support(text: str,
     for item in evidence:
         evidence_facts.extend(_text_facts(
             item["text"], carry_subject=True,
-            default_subject=str(item.get("subject") or "")))
+            default_subject=str(item.get("subject") or ""),
+            carry_condition=True,
+            default_condition=str(item.get("condition") or "")))
 
     if not evidence_facts:
         return True, ""
@@ -1215,13 +1292,22 @@ def _metric_fact_candidates(metric: Dict[str, Any],
     groups = [group for group in _KEYWORD_GROUPS
               if any(member in name for member in group)]
     candidates: List[Dict[str, Any]] = []
+    metric_text = name + " " + str(metric.get("period") or "")
     for fact in facts:
         fact_subject = str(fact.get("subject") or "")
+        if fact_subject == "unknown":
+            continue
         if fact_subject:
             if subject != fact_subject:
                 continue
         elif subject:
             # 指标声称主体，但引用没有适用范围；不能把限定证据当通用证据。
+            continue
+        fact_condition = str(fact.get("condition") or "")
+        if fact_condition == "unknown":
+            continue
+        if fact_condition and _condition_core(fact_condition) not in _condition_core(
+                metric_text):
             continue
         if caliber and fact["caliber"] != caliber:
             continue
@@ -1266,15 +1352,23 @@ def _verify_citations(raw_citations: List[Dict[str, Any]],
             })
             continue
         # 引文自身的「（N）对于…」会在 _text_facts 内生效；这里记录
-        # 引文起点之前（含跨页续段）已经确定的小节主体，供短引文兜底。
-        applicability = (_trailing_subject_of(segment["text"][:located["start"]])
-                         or segment.get("leading_subject") or "")
+        # 引文起点之前（含跨页续段）已经确定的小节主体与条件，供短引文兜底。
+        prefix = segment["text"][:located["start"]]
+        prefix_subject = _trailing_subject_of(prefix)
+        applicability = prefix_subject or segment.get("leading_subject") or ""
+        if prefix_subject:
+            applicability_condition = _trailing_condition_of(prefix)
+        else:
+            applicability_condition = (
+                _trailing_condition_of(prefix)
+                or segment.get("leading_condition") or "")
         verified.append({
             "id": citation["id"], "quote": quote, "document": filename,
             "verified": True, "status": "已核对",
             "locator": locator,
             "source_text": located["source_text"],
             "applicability_subject": applicability,
+            "applicability_condition": applicability_condition,
             "char_start": located["start"], "char_end": located["end"],
         })
     return verified
@@ -1291,7 +1385,8 @@ def _attach_citations(items: List[Dict[str, Any]],
         if good:
             supported, note = _claim_supported(item["text"], [
                 {"text": citation["source_text"],
-                 "subject": citation.get("applicability_subject") or ""}
+                 "subject": citation.get("applicability_subject") or "",
+                 "condition": citation.get("applicability_condition") or ""}
                 for citation in good])
         else:
             supported = False
@@ -1324,13 +1419,20 @@ def _verified_metric_source(metric: Dict[str, Any], parsed: Dict[str, Any],
         located = _locate_quote(metric["quote"], parsed)
         if located is not None and not located["segment"].get("text_incomplete"):
             segment = located["segment"]
-            applicability = (
-                _trailing_subject_of(segment["text"][:located["start"]])
-                or segment.get("leading_subject") or "")
+            prefix = segment["text"][:located["start"]]
+            prefix_subject = _trailing_subject_of(prefix)
+            applicability = prefix_subject or segment.get("leading_subject") or ""
+            if prefix_subject:
+                applicability_condition = _trailing_condition_of(prefix)
+            else:
+                applicability_condition = (
+                    _trailing_condition_of(prefix)
+                    or segment.get("leading_condition") or "")
             return {"source_text": located["source_text"],
                     "locator": {"kind": segment["kind"], "number": segment["number"],
                                 "label": _segment_label(segment)},
-                    "applicability_subject": applicability}
+                    "applicability_subject": applicability,
+                    "applicability_condition": applicability_condition}
         return None
     for citation_id in metric.get("citation_ids") or []:
         citation = citations_by_id.get(citation_id)
@@ -1338,7 +1440,9 @@ def _verified_metric_source(metric: Dict[str, Any], parsed: Dict[str, Any],
             return {"source_text": citation["source_text"],
                     "locator": citation["locator"],
                     "applicability_subject": citation.get(
-                        "applicability_subject") or ""}
+                        "applicability_subject") or "",
+                    "applicability_condition": citation.get(
+                        "applicability_condition") or ""}
     return None
 
 
@@ -1354,7 +1458,10 @@ def _stated_metric(metric: Dict[str, Any], parsed: Dict[str, Any],
                 "note": "没有可在原文中核对的引用，数值保持 null"}
     source_text = source["source_text"]
     facts = _text_facts(source_text, carry_subject=True,
-                        default_subject=source.get("applicability_subject") or "")
+                        default_subject=source.get("applicability_subject") or "",
+                        carry_condition=True,
+                        default_condition=source.get(
+                            "applicability_condition") or "")
     if facts:
         candidates = _metric_fact_candidates(metric, facts)
         if not candidates:
