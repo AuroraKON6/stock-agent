@@ -51,7 +51,6 @@ _ERROR_CODES = {
     "not_found": (404, False),
     "conflict": (409, True),
     "invalid_request": (400, False),
-    "csrf": (403, True),
     "unavailable": (503, True),
     "error": (500, True),
 }
@@ -608,11 +607,10 @@ def classify_error(exc: BaseException) -> Tuple[str, int, str, bool]:
     return code, status, raw or "请求未完成，请稍后重试。", retryable
 
 
-def render_personal_page(csrf_token: str, config: Optional[Dict[str, Any]] = None) -> str:
+def render_personal_page(config: Optional[Dict[str, Any]] = None) -> str:
     limits = personal_limits(config)
-    return (
-        _PAGE_TEMPLATE.replace("__CSRF_JSON__", json.dumps(str(csrf_token)))
-        .replace("__LIMITS_JSON__", json.dumps(limits, ensure_ascii=False))
+    return _PAGE_TEMPLATE.replace(
+        "__LIMITS_JSON__", json.dumps(limits, ensure_ascii=False)
     )
 
 
@@ -646,7 +644,7 @@ button:disabled{opacity:.55;cursor:wait}
 #status:empty{display:none}
 #status.processing{color:#7fb4ff;border-color:#2a4a6a;background:#101a24}
 #status.limit{color:#ffd27a;border-color:#6a5a2a;background:#241e10}
-#status.timeout,#status.credentials,#status.file_validation,#status.error,#status.csrf,#status.invalid_request{color:#ff9d9d;border-color:#6a2a2a;background:#241010}
+#status.timeout,#status.credentials,#status.file_validation,#status.error,#status.invalid_request{color:#ff9d9d;border-color:#6a2a2a;background:#241010}
 #status.ok{color:#8fe08f;border-color:#2a5a2a;background:#102410}
 .cases{list-style:none;margin:0;padding:0;max-height:22rem;overflow-y:auto}
 .cases li{border-top:1px solid #2c2c2c;padding:.45rem .1rem}
@@ -734,7 +732,6 @@ button:disabled{opacity:.55;cursor:wait}
 <script>
 (function () {
   "use strict";
-  var CSRF = __CSRF_JSON__;
   var LIMITS = __LIMITS_JSON__;
 
   var statusEl = document.getElementById("status");
@@ -768,7 +765,6 @@ button:disabled{opacity:.55;cursor:wait}
     not_found: "案件不存在",
     conflict: "版本冲突，请刷新后重试",
     unavailable: "研究入口暂不可用",
-    csrf: "页面校验失败，请刷新页面后重试",
     invalid_request: "上传内容不完整",
     error: "请求失败"
   };
@@ -780,7 +776,7 @@ button:disabled{opacity:.55;cursor:wait}
 
   function errorKind(code) {
     if (code === "limit" || code === "timeout" || code === "credentials" ||
-        code === "file_validation" || code === "csrf") {
+        code === "file_validation") {
       return code;
     }
     return "error";
@@ -1467,7 +1463,6 @@ button:disabled{opacity:.55;cursor:wait}
     setStatus("processing", "正在上传并研究，模型返回前请稍候…");
     api("/api/v1/personal/cases", {
       method: "POST",
-      headers: { "X-Task-Board-CSRF": CSRF },
       body: formData
     }).then(function (out) {
       if (!out.case) throw { code: "error", message: "案件数据为空" };
@@ -1493,7 +1488,7 @@ button:disabled{opacity:.55;cursor:wait}
     setStatus("processing", "正在基于选中的版本追问，模型返回前请稍候…");
     api("/api/v1/personal/cases/" + encodeURIComponent(currentCase.case_id) + "/followup", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Task-Board-CSRF": CSRF },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question: question, parent_task_id: selectedTaskId })
     }).then(function (out) {
       if (!out.case) throw { code: "error", message: "案件数据为空" };

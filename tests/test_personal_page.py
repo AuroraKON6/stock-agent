@@ -119,7 +119,7 @@ class PersonalPageTestBase(unittest.TestCase):
 
     def _create(self, *, symbol="600519", question="这份公告对经营和现金流意味着什么？",
                 filename="公告 2026.html", content=HTML_DOCUMENT,
-                content_type="text/html", csrf=True):
+                content_type="text/html", csrf=False):
         body = _multipart(
             {"symbol": symbol, "question": question},
             filename=filename,
@@ -246,7 +246,7 @@ class PersonalCaseHttpTests(PersonalPageTestBase):
             "POST",
             "/api/v1/personal/cases/{0}/followup".format(case_id),
             {"question": "应收账款上升的原因是什么？", "parent_task_id": first_task},
-            csrf=True,
+            csrf=False,
         )
         self.assertEqual(status, 200, followed)
         versions = followed["case"]["versions"]
@@ -269,7 +269,7 @@ class PersonalCaseHttpTests(PersonalPageTestBase):
             "POST",
             "/api/v1/personal/cases/{0}/followup".format(case_id),
             {"question": "第二个问题"},
-            csrf=True,
+            csrf=False,
         )
         self.assertEqual(status, 200, followed)
         self.assertEqual(len(followed["case"]["versions"]), 2)
@@ -288,25 +288,25 @@ class PersonalCaseHttpTests(PersonalPageTestBase):
             "POST",
             "/api/v1/personal/cases/task_missing/followup",
             {"question": "还有吗？"},
-            csrf=True,
+            csrf=False,
         )
         self.assertEqual(status, 404)
         self.assertEqual(payload["error"]["code"], "not_found")
 
-    def test_csrf_is_required_on_both_posts(self):
-        status, _headers, payload = self._create(csrf=False)
-        self.assertEqual(status, 403)
-        self.assertEqual(payload["error"]["code"], "csrf")
-        status, _headers, created = self._create()
+    def test_personal_posts_accept_no_csrf_token(self):
+        # Plan §2.2 drops CSRF/Origin forgery defenses for the local personal
+        # page; the loopback binding remains the outer boundary.
+        status, _headers, created = self._create(csrf=False)
+        self.assertEqual(status, 200, created)
         case_id = created["case"]["case_id"]
-        status, _headers, payload = self._json(
+        status, _headers, followed = self._json(
             "POST",
             "/api/v1/personal/cases/{0}/followup".format(case_id),
-            {"question": "没有 CSRF 的追问"},
+            {"question": "没有 token 的追问"},
             csrf=False,
         )
-        self.assertEqual(status, 403)
-        self.assertEqual(payload["error"]["code"], "csrf")
+        self.assertEqual(status, 200, followed)
+        self.assertEqual(len(followed["case"]["versions"]), 2)
 
 
 class PersonalUploadValidationTests(PersonalPageTestBase):

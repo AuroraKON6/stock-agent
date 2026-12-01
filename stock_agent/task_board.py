@@ -880,24 +880,6 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
             return factory(), False
         return TaskStore(self.server.task_store.db_path), True
 
-    def _personal_csrf_ok(self) -> bool:
-        expected = str(self.server.csrf_token)
-        supplied = str(self.headers.get("X-Task-Board-CSRF", ""))
-        if supplied and expected and hmac.compare_digest(supplied, expected):
-            return True
-        self._send_json(
-            403,
-            {
-                "status": "error",
-                "error": {
-                    "code": "csrf",
-                    "message": "页面校验失败，请刷新页面后重试。",
-                    "retryable": True,
-                },
-            },
-        )
-        return False
-
     def _send_personal_error(self, exc: BaseException) -> None:
         from .personal_page import classify_error
 
@@ -913,7 +895,7 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
     def _send_personal_page(self) -> None:
         from .personal_page import render_personal_page
 
-        page = render_personal_page(str(self.server.csrf_token), self.server.board_config)
+        page = render_personal_page(self.server.board_config)
         self._send(
             200,
             page.encode("utf-8"),
@@ -998,8 +980,6 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
         if not self._personal_enabled():
             self._send_json(404, {"status": "error", "error": {
                 "code": "not_found", "message": "个人模式未启用。", "retryable": False}})
-            return
-        if not self._personal_csrf_ok():
             return
         from .personal_page import (
             MAX_MULTIPART_OVERHEAD,
@@ -1086,8 +1066,6 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
         if not self._personal_enabled():
             self._send_json(404, {"status": "error", "error": {
                 "code": "not_found", "message": "个人模式未启用。", "retryable": False}})
-            return
-        if not self._personal_csrf_ok():
             return
         from .personal_page import (
             MAX_QUESTION_CHARS,
