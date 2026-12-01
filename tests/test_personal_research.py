@@ -425,6 +425,28 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertEqual(claimed["task_id"], old["task_id"],
                          "个人版本恢复后不得进入旧队列")
 
+    def test_condition_exact_match_is_structural(self):
+        from stock_agent.personal_research import _condition_exact_match
+
+        base = "持股期限在1个月以上至1年（含1年）"
+        self.assertTrue(_condition_exact_match(base, base))
+        self.assertTrue(_condition_exact_match(
+            base + "的境内个人投资者实际税负", base))
+        for text in (
+            base + "之外的境内个人投资者实际税负",
+            base + "以外的境内个人投资者实际税负",
+            base + "并非适用的境内个人投资者实际税负",
+            base + "不再适用的境内个人投资者实际税负",
+            base + "被排除在外的境内个人投资者实际税负",
+            "不满足" + base + "条件的境内个人投资者实际税负",
+            "仅" + base + "（不含1年）的境内个人投资者实际税负",
+            "持股期限在1个月以上至1年的境内个人投资者实际税负",
+            "持股期限在1个月以上至2年（含2年）的境内个人投资者实际税负",
+            "持股期限满1年（含1年）的境内个人投资者实际税负",
+            "境内个人投资者" + base + "的实际税负",
+        ):
+            self.assertFalse(_condition_exact_match(text, base), text)
+
     def test_whitespace_normalization_keeps_numeric_gaps(self):
         from stock_agent.personal_research import _normalize_for_match
 
@@ -899,8 +921,8 @@ class PersonalResearchCaseTests(unittest.TestCase):
             ],
             "citations": [{"id": "scope", "quote": "实际税负为10%"}],
             "metrics": [
-                {"name": "境内个人投资者持股期限在1个月以上至1年（含1年）"
-                         "实际税负", "value": 10, "unit": "%",
+                {"name": "持股期限在1个月以上至1年（含1年）的境内个人"
+                         "投资者实际税负", "value": 10, "unit": "%",
                  "citation_id": "scope"},
                 {"name": "境内个人投资者实际税负", "value": 10, "unit": "%",
                  "citation_id": "scope"},

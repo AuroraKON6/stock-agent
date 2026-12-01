@@ -1082,18 +1082,47 @@ def _condition_of(clause: str) -> str:
     return text
 
 
+_PUNCT_NORMALIZE = str.maketrans({
+    "（": "(", "）": ")", "，": ",", "。": ".", "；": ";",
+    "：": ":", "、": ",", "％": "%", "％": "%",
+})
+
+
+def _normalize_condition_text(text: str) -> str:
+    """去空白、统一全/半角标点；保留括号端点与尾部「的」。"""
+    return re.sub(r"\s+", "", str(text)).translate(_PUNCT_NORMALIZE)
+
+
 def _condition_core(text: str) -> str:
-    """条件比对保留括号里的端点（含1年/不含1年），只去空白与尾部标点。"""
-    return re.sub(r"\s+", "", text).rstrip("的，,。；;")
+    """条件基准串：规范化后去掉尾部「的」与句末标点。"""
+    return _normalize_condition_text(text).rstrip("的,.;:")
 
 
-_CONDITION_NEGATIONS = ("不满足", "不符合", "不适用", "不包含", "不含", "未满",
-                        "未达到", "不涵盖", "排除", "除外")
+def _condition_fragment(text: str, baseline: str) -> Optional[str]:
+    """从结论的某个分句开头取出条件片段；必须与基准串逐字相等。
+
+    fail-closed：条件必须位于分句开头、后接「的」/标点/结束。多一个字
+    （之外/以外/并非/不再/条件…）、少一个字、语序改变、或条件前面还有
+    修饰/否定词，都返回 ``None``（无法可靠核对）。
+    """
+    needle = _condition_core(baseline)
+    if not needle:
+        return None
+    for clause in re.split(r"[，。；\n！？、：:]", str(text)):
+        normalized = _normalize_condition_text(clause).strip("“”\"'「」『』【】[]")
+        if not normalized:
+            continue
+        if not normalized.startswith(needle):
+            continue
+        rest = normalized[len(needle):]
+        if rest and rest[0] not in "的,.;:":
+            continue
+        return needle
+    return None
 
 
-def _condition_negated(text: str) -> bool:
-    """条件被否定/反转（不含 1 年、不满足该条件仍适用…）时不认证。"""
-    return any(token in text for token in _CONDITION_NEGATIONS)
+def _condition_exact_match(text: str, baseline: str) -> bool:
+    return _condition_fragment(text, baseline) is not None
 
 
 def _trailing_condition_of(prefix: str) -> str:
@@ -1248,11 +1277,9 @@ def _claim_fact_matches(claim: Dict[str, Any], fact: Dict[str, Any]) -> bool:
     fact_condition = str(fact.get("condition") or "")
     if fact_condition == "unknown":
         return False
-    if fact_condition:
-        if _condition_negated(claim["text"]):
-            return False
-        if _condition_core(fact_condition) not in _condition_core(claim["text"]):
-            return False
+    if fact_condition and not _condition_exact_match(
+            claim["text"], fact_condition):
+        return False
     if claim["caliber"] and fact["caliber"] != claim["caliber"]:
         return False
     if claim["period"]:
@@ -1316,11 +1343,9 @@ def _metric_fact_candidates(metric: Dict[str, Any],
         fact_condition = str(fact.get("condition") or "")
         if fact_condition == "unknown":
             continue
-        if fact_condition:
-            if _condition_negated(metric_text):
-                continue
-            if _condition_core(fact_condition) not in _condition_core(metric_text):
-                continue
+        if fact_condition and not _condition_exact_match(
+                metric_text, fact_condition):
+            continue
         if caliber and fact["caliber"] != caliber:
             continue
         if period:
