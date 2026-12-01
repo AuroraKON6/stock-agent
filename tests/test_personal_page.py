@@ -353,6 +353,95 @@ class PersonalCaseHttpTests(PersonalPageTestBase):
         self.assertEqual(len(stored), 1)
         self.assertEqual(stored[0].suffix, "")
 
+    def test_pdf_original_survives_store_relocation(self):
+        pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            before = base / "before"
+            before.mkdir()
+            store = TaskStore(before / "tasks.sqlite3")
+            stub = StubPersonalResearch(document_dir=before / "documents")
+            config = dict(self.config)
+            server = create_task_board_server(
+                store, host="127.0.0.1", port=0, config=config,
+                personal_research_module=stub,
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            def request(port, method, path, body=None, headers=None):
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+                try:
+                    connection.request(method, path, body, headers or {})
+                    response = connection.getresponse()
+                    return response.status, dict(response.getheaders()), response.read()
+                finally:
+                    connection.close()
+
+            try:
+                port = server.server_address[1]
+                body = _multipart(
+                    {"symbol": "600900", "question": "PDF 原件回查"},
+                    filename="长江电力-2026-027.pdf", content=pdf,
+                    content_type="application/pdf",
+                )
+                status, _headers, raw = request(
+                    port, "POST", "/api/v1/personal/cases", body,
+                    {"Content-Type": "multipart/form-data; boundary={0}".format(BOUNDARY)},
+                )
+                self.assertEqual(status, 200)
+                created = json.loads(raw.decode("utf-8"))["case"]
+                case_id = created["case_id"]
+                task_id = created["versions"][0]["task_id"]
+                status, _headers, raw = request(
+                    port, "POST", "/api/v1/personal/cases/{0}/followup".format(case_id),
+                    json.dumps({"question": "何时登记？", "parent_task_id": task_id}),
+                    {"Content-Type": "application/json"},
+                )
+                self.assertEqual(status, 200)
+                status, headers, downloaded = request(
+                    port, "GET", "/api/v1/personal/cases/{0}/document".format(case_id),
+                )
+                self.assertEqual(status, 200)
+                self.assertTrue(headers.get("Content-Type", "").startswith("application/pdf"))
+                self.assertEqual(downloaded, pdf)
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
+                store.close()
+
+            after = base / "after"
+            before.rename(after)
+            store = TaskStore(after / "tasks.sqlite3")
+            server = create_task_board_server(
+                store, host="127.0.0.1", port=0, config=config,
+                personal_research_module=stub,
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                status, _headers, raw = request(
+                    port, "GET", "/api/v1/personal/cases/{0}".format(case_id),
+                )
+                self.assertEqual(status, 200)
+                reopened = json.loads(raw.decode("utf-8"))["case"]
+                self.assertEqual(len(reopened["versions"]), 2)
+                self.assertEqual(reopened["versions"][1]["parent_task_id"], task_id)
+                self.assertTrue(reopened["document_available"])
+                status, headers, downloaded = request(
+                    port, "GET", "/api/v1/personal/cases/{0}/document".format(case_id),
+                )
+                self.assertEqual(status, 200)
+                self.assertTrue(headers.get("Content-Type", "").startswith("application/pdf"))
+                self.assertEqual(downloaded, pdf)
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
+                store.close()
+
     def test_original_missing_metadata_is_rejected(self):
         self.stub.document_dir = None
         status, _headers, created = self._create()

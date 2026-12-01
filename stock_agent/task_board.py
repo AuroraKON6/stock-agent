@@ -1062,11 +1062,16 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
                 raise PersonalPageError(
                     "原件超过页面可回查大小上限。", code="file_validation", http_status=413
                 )
-            data = resolved.read_bytes()
-            if len(data) > limit:
-                raise PersonalPageError(
-                    "原件超过页面可回查大小上限。", code="file_validation", http_status=413
-                )
+            # Bound the read itself, not only the earlier stat: a file that
+            # grows between stat and open must not be pulled into memory.
+            with resolved.open("rb") as handle:
+                data = handle.read(limit + 1)
+                if len(data) > limit or handle.read(1):
+                    raise PersonalPageError(
+                        "原件超过页面可回查大小上限。",
+                        code="file_validation",
+                        http_status=413,
+                    )
             if hashlib.sha256(data).hexdigest() != expected_sha:
                 raise PersonalPageError(
                     "原件摘要与案件记录不一致，拒绝返回。",
