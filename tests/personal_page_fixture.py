@@ -197,7 +197,7 @@ class StubPersonalResearch:
             "document": {"filename": filename},
         }
         if self.xss:
-            result["analysis"] = ["<script>window.__stubPwned=1</script>"] + analysis
+            result["analysis"] = analysis + ["<script>window.__stubPwned=1</script>"]
         if self.result_error:
             result["error"] = self.result_error
         return result

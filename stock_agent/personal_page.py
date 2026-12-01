@@ -9,7 +9,7 @@ delegated to the shared four-function boundary in
 branch; tests here inject a same-signature stub, so the page can be verified
 without the entry or a real model call.
 
-Personal mode is explicit opt-in (``personal_research.enabled`` in config or
+Personal mode is explicit opt-in (``personal_page.enabled`` in config or
 ``--personal`` on the module entry point). With the mode off, ``/`` and every
 existing route keep their old behavior; the classic board stays available at
 ``/board`` in both modes.
@@ -25,11 +25,17 @@ from email.parser import BytesParser
 from typing import Any, Dict, List, Optional, Tuple
 
 PERSONAL_PAGE_VERSION = "1.0"
-MAX_UPLOAD_BYTES = 8 * 1024 * 1024
+# These defaults mirror stock_agent.personal_research (KONM-203). When that
+# module is present its constants win, so the page and the entry cannot
+# disagree about the accepted document size or question length.
+DEFAULT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024
+DEFAULT_DAILY_MODEL_CALL_LIMIT = 20
+DEFAULT_MODEL_TIMEOUT_SECONDS = 90
+MAX_UPLOAD_BYTES = DEFAULT_MAX_UPLOAD_BYTES
 MAX_MULTIPART_OVERHEAD = 1 * 1024 * 1024
-MAX_QUESTION_CHARS = 4000
+MAX_QUESTION_CHARS = 2000
 MAX_SYMBOL_CHARS = 32
-MAX_FILENAME_CHARS = 180
+MAX_FILENAME_CHARS = 200
 
 _HTML_EXTENSIONS = {".html", ".htm", ".xhtml"}
 _HTML_TYPES = {"text/html", "application/xhtml+xml"}
@@ -104,11 +110,17 @@ class PersonalPageError(ValueError):
 
 
 def personal_mode_enabled(config: Optional[Dict[str, Any]]) -> bool:
-    """Explicit opt-in only: no config key means the old board behavior."""
+    """Explicit opt-in only: no config key means the old board behavior.
+
+    The flag lives in its own ``personal_page`` section (or the top-level
+    ``personal_mode`` bool). It deliberately does NOT read
+    ``personal_research.enabled``: that section is validated by the research
+    entry, which rejects unknown fields such as ``enabled``.
+    """
 
     if not isinstance(config, dict):
         return False
-    section = config.get("personal_research")
+    section = config.get("personal_page")
     if isinstance(section, dict) and "enabled" in section:
         return bool(section.get("enabled"))
     if isinstance(config.get("personal_mode"), bool):
@@ -116,33 +128,62 @@ def personal_mode_enabled(config: Optional[Dict[str, Any]]) -> bool:
     return False
 
 
+def _entry_limits() -> Dict[str, int]:
+    """Read the research entry's own defaults/size cap when it is present."""
+
+    try:
+        from . import personal_research as entry
+
+        return {
+            "daily_limit": int(getattr(
+                entry, "DEFAULT_DAILY_MODEL_CALL_LIMIT", DEFAULT_DAILY_MODEL_CALL_LIMIT)),
+            "timeout_seconds": int(getattr(
+                entry, "DEFAULT_MODEL_TIMEOUT_SECONDS", DEFAULT_MODEL_TIMEOUT_SECONDS)),
+            "max_upload_bytes": int(getattr(
+                entry, "MAX_DOCUMENT_BYTES", DEFAULT_MAX_UPLOAD_BYTES)),
+            "max_question_chars": int(getattr(
+                entry, "MAX_QUESTION_CHARS", MAX_QUESTION_CHARS)),
+        }
+    except Exception:
+        return {
+            "daily_limit": DEFAULT_DAILY_MODEL_CALL_LIMIT,
+            "timeout_seconds": DEFAULT_MODEL_TIMEOUT_SECONDS,
+            "max_upload_bytes": DEFAULT_MAX_UPLOAD_BYTES,
+            "max_question_chars": MAX_QUESTION_CHARS,
+        }
+
+
 def personal_limits(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Public page numbers only (never credentials, model URLs or keys)."""
+    """Public page numbers only (never credentials, model URLs or keys).
 
-    section = (config or {}).get("personal_research") if isinstance(config, dict) else {}
-    section = section if isinstance(section, dict) else {}
+    ``personal_research`` uses exactly ``daily_model_call_limit`` and
+    ``model_timeout_seconds``; the research entry rejects any other field, so
+    web-only knobs live under ``personal_page`` instead.
+    """
 
-    def _positive_int(*keys: str) -> Optional[int]:
-        for key in keys:
-            value = section.get(key)
-            if isinstance(value, bool):
-                continue
-            if isinstance(value, (int, float)) and value > 0:
-                return int(value)
+    page_section = (config or {}).get("personal_page") if isinstance(config, dict) else {}
+    page_section = page_section if isinstance(page_section, dict) else {}
+    entry_section = (config or {}).get("personal_research") if isinstance(config, dict) else {}
+    entry_section = entry_section if isinstance(entry_section, dict) else {}
+    defaults = _entry_limits()
+
+    def _positive_int(value: Any) -> Optional[int]:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)) and value > 0:
+            return int(value)
         return None
 
-    limits: Dict[str, Any] = {}
-    daily_limit = _positive_int("daily_limit", "max_calls_per_day", "max_calls", "limit")
-    if daily_limit is not None:
-        limits["daily_limit"] = daily_limit
-    timeout_seconds = _positive_int(
-        "timeout_seconds", "request_timeout_seconds", "timeout", "model_timeout_seconds"
-    )
-    if timeout_seconds is not None:
-        limits["timeout_seconds"] = timeout_seconds
-    upload_bytes = _positive_int("max_upload_bytes") or MAX_UPLOAD_BYTES
-    limits["max_upload_bytes"] = int(upload_bytes)
-    limits["max_upload_mb"] = round(upload_bytes / (1024.0 * 1024.0), 1)
+    limits: Dict[str, Any] = {
+        "daily_limit": _positive_int(entry_section.get("daily_model_call_limit"))
+        or defaults["daily_limit"],
+        "timeout_seconds": _positive_int(entry_section.get("model_timeout_seconds"))
+        or defaults["timeout_seconds"],
+        "max_upload_bytes": _positive_int(page_section.get("max_upload_bytes"))
+        or defaults["max_upload_bytes"],
+        "max_question_chars": defaults["max_question_chars"],
+    }
+    limits["max_upload_mb"] = round(limits["max_upload_bytes"] / (1024.0 * 1024.0), 1)
     return limits
 
 
@@ -284,16 +325,8 @@ def validate_document(
         raise PersonalPageError(
             "HTML 文件包含二进制内容，无法作为公告文本读取。", code="file_validation"
         )
-    try:
-        document.decode("utf-8")
-    except UnicodeDecodeError:
-        try:
-            document.decode("gb18030")
-        except UnicodeDecodeError:
-            raise PersonalPageError(
-                "HTML 文件不是可识别的文本编码（支持 UTF-8 或 GB18030）。",
-                code="file_validation",
-            )
+    # Text encoding/HTML body extraction stays with personal_research; the page
+    # only rejects binary-looking uploads before anything is persisted.
     return kind
 
 
@@ -387,8 +420,17 @@ def normalize_case_detail(payload: Any) -> Optional[Dict[str, Any]]:
             "研究入口返回了无效的案件数据。", code="unavailable"
         )
     detail = _strip_sensitive(payload)
+    case_document_label = (
+        _document_label(detail.get("document"))
+        or _document_label(detail.get("original"))
+        or _document_label(detail.get("source"))
+        or _document_label(detail.get("filename"))
+        or _document_label(detail.get("document_name"))
+    )
     for raw_key in ("document", "original", "source", "filename", "document_name"):
         detail.pop(raw_key, None)
+    if case_document_label:
+        detail["document_name"] = case_document_label
     versions = detail.get("versions")
     normalized: List[Dict[str, Any]] = []
     if isinstance(versions, list):
@@ -424,6 +466,8 @@ def normalize_case_detail(payload: Any) -> Optional[Dict[str, Any]]:
                     result.pop(raw_key, None)
                 if not label:
                     label = result_label
+            if not label:
+                label = case_document_label
             if label:
                 item["document_name"] = label
             normalized.append(item)
@@ -457,7 +501,7 @@ def normalize_case_list(payload: Any) -> List[Dict[str, Any]]:
         version_count = item.get("version_count")
         if isinstance(version_count, int) and not isinstance(version_count, bool):
             entry["version_count"] = version_count
-        status = item.get("status")
+        status = item.get("status") or item.get("latest_status")
         if isinstance(status, str) and status:
             entry["status"] = status
         cases.append(entry)
@@ -495,6 +539,8 @@ def classify_error(exc: BaseException) -> Tuple[str, int, str, bool]:
                 "上限",
                 "次数已满",
                 "call limit",
+                "额度已用完",
+                "模型调用额度",
             )
         ):
             code = "limit"
@@ -510,6 +556,8 @@ def classify_error(exc: BaseException) -> Tuple[str, int, str, bool]:
                 "not configured",
                 "缺少凭据",
                 "未配置密钥",
+                "未配置模型",
+                "密钥",
             )
         ):
             code = "credentials"
@@ -524,13 +572,27 @@ def classify_error(exc: BaseException) -> Tuple[str, int, str, bool]:
                 "unsupported file",
                 "unrecognized file",
                 "document too",
+                "document 超过",
+                "document 为空",
+                "没有可读正文",
+                "没有可用文字",
+                "utf-8",
+                "原件",
                 "文件",
             )
         ):
             code = "file_validation"
         elif any(
             token in haystack
-            for token in ("unknown case", "not found", "no such case", "unknown task", "不存在")
+            for token in (
+                "unknown case",
+                "not found",
+                "no such case",
+                "unknown task",
+                "不存在",
+                "未知案件",
+                "未知任务",
+            )
         ):
             code = "not_found"
         elif any(
@@ -612,6 +674,7 @@ button:disabled{opacity:.55;cursor:wait}
 .claim-text{white-space:pre-wrap;word-break:break-word}
 .badge{display:inline-block;font-size:.68rem;border-radius:.5rem;padding:.05rem .4rem;margin-left:.35rem;vertical-align:baseline}
 .badge.verify{background:#3a2d10;color:#ffd27a;border:1px solid #6a5a2a}
+.badge.ok{background:#14240f;color:#8fe08f;border:1px solid #2a5a2a}
 .claim-cites{margin:.25rem 0 .1rem}
 .citation{border-top:1px dashed #333;padding:.35rem 0;font-size:.78rem}
 .citation:first-child{border-top:0}
@@ -621,7 +684,7 @@ button:disabled{opacity:.55;cursor:wait}
 .muted{color:#888}
 .metrics{width:100%;border-collapse:collapse;font-size:.8rem}
 .metrics th,.metrics td{border:1px solid #333;padding:.25rem .45rem;text-align:left;vertical-align:top}
-.metrics th{color:#bbb;font-weight:500;width:40%}
+.metrics th{color:#bbb;font-weight:500;width:auto}
 .task-id{color:#777;font-size:.7rem;word-break:break-all}
 .followup{margin-top:1rem;border-top:1px solid #333;padding-top:.6rem}
 #followup-parent{font-size:.75rem;color:#ffc861}
@@ -822,6 +885,15 @@ button:disabled{opacity:.55;cursor:wait}
 
   function citationPlace(citation) {
     if (!citation || typeof citation !== "object") return "";
+    var locator = citation.locator;
+    if (locator && typeof locator === "object") {
+      if (locator.label) return String(locator.label);
+      if (locator.number !== undefined && locator.number !== null && locator.number !== "") {
+        var kind = String(locator.kind || "");
+        if (kind === "pdf_page") return "第 " + locator.number + " 页";
+        return "第 " + locator.number + " 段";
+      }
+    }
     var page = citation.page !== undefined ? citation.page : citation.physical_page;
     if (page !== undefined && page !== null && page !== "") return "第 " + page + " 页";
     if (citation.paragraph !== undefined && citation.paragraph !== null && citation.paragraph !== "") {
@@ -834,9 +906,12 @@ button:disabled{opacity:.55;cursor:wait}
 
   function citationSnippet(citation) {
     if (!citation || typeof citation !== "object") return "";
-    var value = citation.snippet !== undefined ? citation.snippet
-      : (citation.quote !== undefined ? citation.quote
-        : (citation.text !== undefined ? citation.text : citation.excerpt));
+    // source_text is the verified original passage; quote is the model's
+    // proposed fragment and is useful when verification failed.
+    var value = citation.source_text !== undefined ? citation.source_text
+      : (citation.snippet !== undefined ? citation.snippet
+        : (citation.quote !== undefined ? citation.quote
+          : (citation.text !== undefined ? citation.text : citation.excerpt)));
     return value === undefined || value === null ? "" : String(value);
   }
 
@@ -894,27 +969,48 @@ button:disabled{opacity:.55;cursor:wait}
   function itemExplicitlyUnverified(item) {
     if (!item || typeof item !== "object") return false;
     if (item.needs_verification === true || item.verified === false) return true;
-    var status = String(item.verification || item.status || "").toLowerCase();
-    return status === "pending" || status === "unverified" || status === "needs_verification";
+    var status = String(item.verification || item.status || "");
+    if (/待核实|pending|unverified|needs_verification/i.test(status)) return true;
+    return String(item.text || "").indexOf("【待核实】") >= 0;
+  }
+
+  function claimText(item, unverified) {
+    var text = displayText(item);
+    if (unverified) text = text.replace(/\s*【待核实】\s*$/, "").trim();
+    return text;
   }
 
   function claimsWithCitations(result, key) {
-    var value = result ? result[key] : null;
+    var itemsKey = key + "_items";
+    var value = result && Array.isArray(result[itemsKey]) ? result[itemsKey] : null;
+    if (!value) value = result ? result[key] : null;
     if (!Array.isArray(value)) return [];
     var citations = citationsOf(result);
+    var byId = {};
+    citations.forEach(function (citation) {
+      if (citation && citation.id !== undefined && citation.id !== null) {
+        byId[String(citation.id)] = citation;
+      }
+    });
     var hasMapping = false;
     for (var i = 0; i < citations.length; i += 1) {
       if (citationClaimIndex(citations[i]) !== null) { hasMapping = true; break; }
     }
     return value.map(function (item, index) {
       var own = [];
+      var mapped = [];
       if (item && typeof item === "object") {
         var inline = item.citations || item.sources || item.evidence;
         if (Array.isArray(inline)) own = inline;
+        var ids = item.citation_ids || item.citationIds;
+        if (Array.isArray(ids)) {
+          ids.forEach(function (id) { if (byId[String(id)]) mapped.push(byId[String(id)]); });
+        }
       }
-      var mapped = [];
-      for (var j = 0; j < citations.length; j += 1) {
-        if (citationClaimIndex(citations[j]) === index) mapped.push(citations[j]);
+      if (!mapped.length) {
+        for (var j = 0; j < citations.length; j += 1) {
+          if (citationClaimIndex(citations[j]) === index) mapped.push(citations[j]);
+        }
       }
       var unverified = itemExplicitlyUnverified(item);
       if (!unverified && !own.length && !mapped.length) {
@@ -947,7 +1043,7 @@ button:disabled{opacity:.55;cursor:wait}
     }
     claimsWithCitations(result, key).forEach(function (entry) {
       var block = el("div", "claim");
-      var text = el("div", "claim-text", displayText(entry.item));
+      var text = el("div", "claim-text", claimText(entry.item, entry.unverified));
       if (entry.unverified) text.appendChild(el("span", "badge verify", "待核实"));
       block.appendChild(text);
       if (entry.citations.length) {
@@ -971,38 +1067,61 @@ button:disabled{opacity:.55;cursor:wait}
     return [];
   }
 
+  function pendingItems(result) {
+    var out = [];
+    var seen = {};
+    function add(kind, text) {
+      text = String(text === undefined || text === null ? "" : text).trim();
+      if (!text || seen[text]) return;
+      seen[text] = true;
+      out.push({ kind: kind, text: text });
+    }
+    pendingList(result).forEach(function (entry) {
+      var text = typeof entry === "object" && entry !== null
+        ? displayText(entry.text || entry.claim || entry.reason || entry)
+        : displayText(entry);
+      add("待核实项", text);
+    });
+    ["analysis", "counterevidence"].forEach(function (key) {
+      claimsWithCitations(result, key).forEach(function (entry) {
+        if (entry.unverified) add("结论", claimText(entry.item, true));
+      });
+    });
+    citationsOf(result).forEach(function (citation) {
+      if (citation && (citation.verified === false ||
+          /待核实/.test(String(citation.status || "")))) {
+        var snippet = citationSnippet(citation) || (citation && citation.quote) || "";
+        add("引用", snippet + (citation && citation.note ? " — " + citation.note : ""));
+      }
+    });
+    var metrics = result && Array.isArray(result.metrics) ? result.metrics : [];
+    metrics.forEach(function (metric) {
+      if (metric && (metric.verified === false ||
+          /待核实/.test(String(metric.status || "")))) {
+        add("指标", (metric.name || "指标") +
+          (metric.note ? "：" + metric.note : "（数值保持 null）"));
+      }
+    });
+    return out;
+  }
+
   function renderPendingSection(result) {
     var section = el("div", "result-section");
     section.appendChild(el("h4", null, "待核实"));
-    var pending = pendingList(result);
+    var pending = pendingItems(result);
     if (pending.length) {
       pending.forEach(function (entry) {
-        var text = typeof entry === "object" && entry !== null
-          ? displayText(entry.text || entry.claim || entry.reason || entry)
-          : displayText(entry);
         var row = el("div", "claim");
-        var label = el("div", "claim-text", text);
+        var label = el("div", "claim-text", entry.text);
         label.appendChild(el("span", "badge verify", "待核实"));
         row.appendChild(label);
         section.appendChild(row);
       });
       return section;
     }
-    var flagged = [];
-    ["analysis", "counterevidence"].forEach(function (key) {
-      claimsWithCitations(result, key).forEach(function (entry) {
-        if (entry.unverified) flagged.push(displayText(entry.item));
-      });
-    });
-    if (flagged.length) {
-      section.appendChild(el("div", "hint", "以下结论原件引用不足，标记为「待核实」："));
-      flagged.forEach(function (text) {
-        var row = el("div", "claim");
-        var label = el("div", "claim-text", text);
-        label.appendChild(el("span", "badge verify", "待核实"));
-        row.appendChild(label);
-        section.appendChild(row);
-      });
+    var count = result && result.pending_verification_count;
+    if (typeof count === "number" && count > 0) {
+      section.appendChild(el("div", "hint", "共 " + count + " 项待核实。"));
     } else {
       section.appendChild(el("div", "empty", "（无待核实项）"));
     }
@@ -1047,7 +1166,52 @@ button:disabled{opacity:.55;cursor:wait}
       section.appendChild(el("div", "missing", "null（缺失）"));
       return section;
     }
-    if (typeof metrics !== "object" || Array.isArray(metrics)) {
+    if (Array.isArray(metrics)) {
+      if (!metrics.length) {
+        section.appendChild(el("div", "empty", "（空）"));
+        return section;
+      }
+      var grid = el("table", "metrics");
+      var header = el("tr");
+      ["指标", "数值", "单位", "状态", "出处"].forEach(function (label) {
+        header.appendChild(el("th", null, label));
+      });
+      grid.appendChild(header);
+      metrics.forEach(function (metric) {
+        if (!metric || typeof metric !== "object") {
+          var raw = el("tr");
+          raw.appendChild(el("td", null, displayText(metric)));
+          grid.appendChild(raw);
+          return;
+        }
+        var row = el("tr");
+        row.appendChild(el("th", null, metric.name || "（未命名指标）"));
+        var valueCell = el("td");
+        valueCell.appendChild(metricValue(metric.value));
+        row.appendChild(valueCell);
+        row.appendChild(el("td", null, metric.unit || "—"));
+        var unverified = metric.verified === false ||
+          /待核实/.test(String(metric.status || ""));
+        var statusCell = el("td");
+        statusCell.appendChild(el("span", unverified ? "badge verify" : "badge ok",
+          unverified ? "待核实" : "已核对"));
+        row.appendChild(statusCell);
+        var sourceCell = el("td");
+        if (metric.locator) {
+          sourceCell.appendChild(el("div", "cite-head",
+            citationPlace({ locator: metric.locator })));
+        }
+        if (metric.source_quote) {
+          sourceCell.appendChild(el("pre", "snippet", metric.source_quote));
+        }
+        if (metric.note) sourceCell.appendChild(el("div", "hint", metric.note));
+        row.appendChild(sourceCell);
+        grid.appendChild(row);
+      });
+      section.appendChild(grid);
+      return section;
+    }
+    if (typeof metrics !== "object") {
       section.appendChild(el("div", "empty", displayText(metrics)));
       return section;
     }
@@ -1163,6 +1327,26 @@ button:disabled{opacity:.55;cursor:wait}
     });
   }
 
+  function classifyVersionError(text) {
+    var value = String(text || "");
+    if (/未配置模型|密钥|API[_ ]?KEY|credential/i.test(value)) return "credentials";
+    if (/额度|上限|次数|quota|daily[ _-]?limit|rate limit/i.test(value)) return "limit";
+    if (/超时|timeout|timed out|deadline/i.test(value)) return "timeout";
+    if (/PDF|HTML|原件|文件|文本层|编码|上传|document/i.test(value)) return "file_validation";
+    return "error";
+  }
+
+  function maybeShowVersionError(detail) {
+    var latest = latestVersion(detail);
+    if (!latest || isProcessing(latest.status)) return false;
+    var text = latest.error || (latest.result && latest.result.error) || "";
+    if (!text) return false;
+    var code = classifyVersionError(text);
+    setStatus(errorKind(code),
+      (STATUS_LABELS[code] || STATUS_LABELS.error) + "：" + String(text));
+    return true;
+  }
+
   function renderCase(detail, message, scroll) {
     currentCase = detail;
     casePanel.hidden = false;
@@ -1179,7 +1363,11 @@ button:disabled{opacity:.55;cursor:wait}
     renderVersions(detail);
     renderVersion(detail);
     if (scroll !== false) casePanel.scrollIntoView({ block: "start", behavior: "smooth" });
-    if (message) setStatus("ok", message);
+    var latest = latestVersion(detail);
+    if (message && latest && (latest.status === "succeeded" || !latest.status)) {
+      setStatus("ok", message);
+    }
+    maybeShowVersionError(detail);
     maybePoll(detail);
   }
 
@@ -1197,7 +1385,7 @@ button:disabled{opacity:.55;cursor:wait}
     if (!latest || !isProcessing(latest.status)) {
       if (pollCaseId === (detail && detail.case_id)) {
         stopPoll();
-        setStatus("ok", "处理完成。");
+        if (!maybeShowVersionError(detail)) setStatus("ok", "处理完成。");
       }
       return;
     }
@@ -1229,8 +1417,8 @@ button:disabled{opacity:.55;cursor:wait}
       .then(function (out) {
         if (!out.case) throw { code: "not_found", message: "案件不存在" };
         selectedTaskId = "";
+        setStatus("", "");
         renderCase(out.case, message);
-        if (!message) setStatus("", "");
         return out.case;
       })
       .catch(showError);

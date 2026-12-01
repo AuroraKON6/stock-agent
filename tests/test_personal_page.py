@@ -53,12 +53,12 @@ HTML_DOCUMENT = (
 
 class PersonalPageTestBase(unittest.TestCase):
     config = {
+        "personal_page": {"enabled": True},
         "personal_research": {
-            "enabled": True,
-            "daily_limit": 7,
-            "timeout_seconds": 45,
-            "api_key": "sk-test-must-not-leak",
-        }
+            "daily_model_call_limit": 7,
+            "model_timeout_seconds": 45,
+        },
+        "llm_agent": {"api_key": "sk-test-must-not-leak"},
     }
 
     def setUp(self):
@@ -457,6 +457,124 @@ class PersonalErrorProjectionTests(PersonalPageTestBase):
         self.assertIn("sk-result-secret", json.dumps(
             self.stub.get_case(None, case_id=case_id), ensure_ascii=False
         ))
+
+
+class PersonalContractAlignmentTests(unittest.TestCase):
+    """Guards the KONM-203 entry contract the page must not break."""
+
+    def test_mode_flag_is_separate_from_entry_config(self):
+        from stock_agent.personal_page import personal_mode_enabled
+
+        self.assertTrue(personal_mode_enabled({"personal_page": {"enabled": True}}))
+        self.assertTrue(personal_mode_enabled({"personal_mode": True}))
+        # The entry rejects unknown personal_research fields, so this key must
+        # never be the page switch.
+        self.assertFalse(personal_mode_enabled(
+            {"personal_research": {"enabled": True}}
+        ))
+        self.assertFalse(personal_mode_enabled({}))
+
+    def test_limits_use_entry_keys_and_defaults(self):
+        from stock_agent.personal_page import personal_limits
+
+        limits = personal_limits({
+            "personal_page": {"max_upload_bytes": 1024},
+            "personal_research": {
+                "daily_model_call_limit": 3,
+                "model_timeout_seconds": 7,
+            },
+        })
+        self.assertEqual(limits["daily_limit"], 3)
+        self.assertEqual(limits["timeout_seconds"], 7)
+        self.assertEqual(limits["max_upload_bytes"], 1024)
+        self.assertEqual(limits["max_upload_mb"], 0.0)
+        defaults = personal_limits({})
+        self.assertGreaterEqual(defaults["daily_limit"], 1)
+        self.assertGreaterEqual(defaults["timeout_seconds"], 1)
+        self.assertGreaterEqual(defaults["max_upload_bytes"], 1)
+        self.assertGreaterEqual(defaults["max_question_chars"], 1)
+
+    def test_real_entry_shape_projection_keeps_locators_and_hides_path(self):
+        from stock_agent.personal_page import normalize_case_detail
+
+        detail = normalize_case_detail({
+            "case_id": "case_1",
+            "symbol": "600519",
+            "document": {
+                "filename": "公告 2026.html",
+                "path": "/private/personal_documents/obj",
+                "sha256": "a" * 64,
+                "format": "html",
+            },
+            "versions": [{
+                "task_id": "task_1",
+                "status": "succeeded",
+                "result": {
+                    "analysis": ["营收增长（出处：公告 2026.html 第1段）"],
+                    "analysis_items": [{
+                        "text": "营收增长（出处：公告 2026.html 第1段）",
+                        "status": "已核对",
+                        "citation_ids": ["c1"],
+                    }],
+                    "citations": [{
+                        "id": "c1",
+                        "quote": "营业收入同比增长 12.3%",
+                        "document": "公告 2026.html",
+                        "verified": True,
+                        "status": "已核对",
+                        "locator": {"kind": "html_paragraph", "number": 1, "label": "第1段"},
+                        "source_text": "营业收入同比增长 12.3%。",
+                    }],
+                    "metrics": [{
+                        "name": "营收同比",
+                        "value": 12.3,
+                        "unit": "%",
+                        "status": "已核对",
+                        "verified": True,
+                        "locator": {"kind": "html_paragraph", "number": 1, "label": "第1段"},
+                        "source_quote": "营业收入同比增长 12.3%。",
+                    }],
+                    "pending_verification_count": 0,
+                },
+            }],
+        })
+        text = json.dumps(detail, ensure_ascii=False)
+        self.assertEqual(detail["document_name"], "公告 2026.html")
+        self.assertEqual(detail["versions"][0]["document_name"], "公告 2026.html")
+        self.assertNotIn("/private/personal_documents", text)
+        result = detail["versions"][0]["result"]
+        self.assertEqual(result["citations"][0]["locator"]["label"], "第1段")
+        self.assertEqual(result["citations"][0]["source_text"], "营业收入同比增长 12.3%。")
+        self.assertEqual(result["metrics"][0]["value"], 12.3)
+
+    def test_case_list_latest_status_is_projected(self):
+        from stock_agent.personal_page import normalize_case_list
+
+        cases = normalize_case_list([{
+            "case_id": "case_1",
+            "symbol": "600519",
+            "question": "问题",
+            "updated_at": "2026-12-02T00:00:00+08:00",
+            "version_count": 2,
+            "latest_status": "succeeded",
+        }])
+        self.assertEqual(cases[0]["status"], "succeeded")
+        self.assertEqual(cases[0]["version_count"], 2)
+
+    def test_real_entry_error_messages_map_to_page_states(self):
+        from stock_agent.personal_page import classify_error
+
+        cases = {
+            "未知案件：task_missing": "not_found",
+            "未配置模型：需要 llm_agent.enabled=true 且设置 LLM_API_KEY": "credentials",
+            "模型调用额度已用完（今日 20/20 次），本次未调用模型": "limit",
+            "模型调用超时（90 秒）": "timeout",
+            "原件文件缺失，无法追问：公告.html": "file_validation",
+            "HTML 原件不是有效 UTF-8": "file_validation",
+            "PDF 文本层没有可用文字": "file_validation",
+        }
+        for message, expected in cases.items():
+            self.assertEqual(classify_error(RuntimeError(message))[0], expected, message)
 
 
 if __name__ == "__main__":

@@ -1015,6 +1015,7 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
 
         limits = personal_limits(self.server.board_config)
         max_upload = int(limits["max_upload_bytes"])
+        max_question = int(limits.get("max_question_chars") or MAX_QUESTION_CHARS)
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
             self._send_personal_error(
@@ -1045,9 +1046,9 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
                 raise PersonalPageError("股票代码过长。", code="invalid_request")
             if not question:
                 raise PersonalPageError("请填写研究问题。", code="invalid_request")
-            if len(question) > MAX_QUESTION_CHARS:
+            if len(question) > max_question:
                 raise PersonalPageError(
-                    "研究问题超过 {0} 字上限。".format(MAX_QUESTION_CHARS),
+                    "研究问题超过 {0} 字上限。".format(max_question),
                     code="invalid_request",
                 )
             if upload is None:
@@ -1118,10 +1119,16 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
                 PersonalPageError("请填写追问内容。", code="invalid_request")
             )
             return
-        if len(question) > MAX_QUESTION_CHARS:
+        from .personal_page import personal_limits
+
+        max_question = int(
+            personal_limits(self.server.board_config).get("max_question_chars")
+            or MAX_QUESTION_CHARS
+        )
+        if len(question) > max_question:
             self._send_personal_error(
                 PersonalPageError(
-                    "追问内容超过 {0} 字上限。".format(MAX_QUESTION_CHARS),
+                    "追问内容超过 {0} 字上限。".format(max_question),
                     code="invalid_request",
                 )
             )
@@ -1492,7 +1499,7 @@ def main() -> None:
     parser.add_argument(
         "--personal",
         action="store_true",
-        help="显式启用个人研究页（也可在配置中设置 personal_research.enabled=true）",
+        help="显式启用个人研究页（也可在配置中设置 personal_page.enabled=true）",
     )
     args = parser.parse_args()
     from .config import load_config
