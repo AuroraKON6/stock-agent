@@ -299,6 +299,30 @@ try {
   check("reopen_shows_selected_version_and_original",
         reopened.text.includes(uploadName) && reopened.text.includes("账期调整"));
 
+  // ---- original document retrieval --------------------------------------
+  const documentHref = await evaluate(
+    "(() => { const link = document.querySelector('#version-view a.orig-link');" +
+    " return link ? link.getAttribute('href') : ''; })()"
+  );
+  check("original_link_visible", documentHref.indexOf("/document") >= 0, documentHref);
+  const original = await evaluate(`(async () => {
+    const response = await fetch(${JSON.stringify(documentHref)});
+    const text = await response.text();
+    return {
+      status: response.status,
+      type: response.headers.get('content-type'),
+      text: text,
+      pwned: window.__uploadedPwned === undefined ? null : window.__uploadedPwned
+    };
+  })()`);
+  check("original_served_as_safe_text",
+        original.status === 200 &&
+        String(original.type || "").startsWith("text/plain") &&
+        original.text.indexOf("营业收入同比增长 12.3%") >= 0 &&
+        original.pwned === null,
+        JSON.stringify({ status: original.status, type: original.type,
+                         pwned: original.pwned, text: original.text.slice(0, 120) }));
+
   // ---- history race: a slow older detail response must not win -----------
   // Start the server with --race: symbol 600519's detail response is delayed.
   async function createCase(symbol, question) {

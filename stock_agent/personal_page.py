@@ -419,8 +419,13 @@ def normalize_case_detail(payload: Any) -> Optional[Dict[str, Any]]:
             "研究入口返回了无效的案件数据。", code="unavailable"
         )
     detail = _strip_sensitive(payload)
+    case_document = detail.get("document")
+    document_available = bool(
+        isinstance(case_document, dict)
+        and (case_document.get("path") or case_document.get("relative_path"))
+    )
     case_document_label = (
-        _document_label(detail.get("document"))
+        _document_label(case_document)
         or _document_label(detail.get("original"))
         or _document_label(detail.get("source"))
         or _document_label(detail.get("filename"))
@@ -430,6 +435,7 @@ def normalize_case_detail(payload: Any) -> Optional[Dict[str, Any]]:
         detail.pop(raw_key, None)
     if case_document_label:
         detail["document_name"] = case_document_label
+    detail["document_available"] = document_available
     versions = detail.get("versions")
     normalized: List[Dict[str, Any]] = []
     if isinstance(versions, list):
@@ -666,6 +672,7 @@ button:disabled{opacity:.55;cursor:wait}
 .version-head b{color:#ffc861}
 .version-question{font-size:.88rem;margin:.2rem 0 .5rem;white-space:pre-wrap}
 .version-orig{font-size:.76rem;color:#9fd0ff;margin:.2rem 0 .7rem;word-break:break-all}
+.version-orig a{color:#9fd0ff}
 .result-section{margin:.75rem 0}
 .result-section h4{font-size:.8rem;margin:0 0 .35rem;color:#cfcfcf}
 .claim{border-left:2px solid #444;padding:.15rem .55rem;margin:.35rem 0;font-size:.84rem}
@@ -1284,10 +1291,19 @@ button:disabled{opacity:.55;cursor:wait}
     container.appendChild(head);
     container.appendChild(el("div", "version-question", version.question || "（无问题文本）"));
     var original = originalName(detail, version, version.result);
-    container.appendChild(el(
+    var origLine = el(
       "div", "version-orig",
       original ? "原件：" + original : "原件：随案件保存（结果中暂未返回文件名）"
-    ));
+    );
+    if (detail.document_available && detail.case_id) {
+      var origLink = el("a", "orig-link", "查看原件");
+      origLink.href = "/api/v1/personal/cases/" + encodeURIComponent(detail.case_id) + "/document";
+      origLink.target = "_blank";
+      origLink.rel = "noopener";
+      origLine.appendChild(document.createTextNode(" · "));
+      origLine.appendChild(origLink);
+    }
+    container.appendChild(origLine);
     var versionTask = el("div", "task-id", "task_id：" + (version.task_id || ""));
     if (version.parent_task_id) versionTask.textContent += " · parent：" + version.parent_task_id;
     container.appendChild(versionTask);

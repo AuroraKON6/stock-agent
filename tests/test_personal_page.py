@@ -67,7 +67,8 @@ class PersonalPageTestBase(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.store = TaskStore(self.root / "tasks.sqlite3")
         self.addCleanup(self.store.close)
-        self.stub = StubPersonalResearch()
+        self.documents_dir = self.root / "documents"
+        self.stub = StubPersonalResearch(document_dir=self.documents_dir)
         self.server, self.port = self._serve(self.config, self.stub)
 
     def _serve(self, config, stub, store=None):
@@ -303,6 +304,75 @@ class PersonalCaseHttpTests(PersonalPageTestBase):
         self.assertEqual(len(reopened["case"]["versions"]), 2)
         status, _headers, listing = self._json("GET", "/api/v1/personal/cases")
         self.assertEqual(listing["cases"][0]["version_count"], 2)
+
+    def test_original_document_is_served_as_safe_text(self):
+        status, _headers, created = self._create()
+        self.assertEqual(status, 200)
+        case_id = created["case"]["case_id"]
+        status, headers, raw = self._request(
+            "GET", "/api/v1/personal/cases/{0}/document".format(case_id)
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, HTML_DOCUMENT)
+        self.assertTrue(headers.get("Content-Type", "").startswith("text/plain"))
+        self.assertIn("filename*=UTF-8''%E5%85%AC%E5%91%8A%202026.html",
+                      headers.get("Content-Disposition", ""))
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+        status, _headers, detail = self._json(
+            "GET", "/api/v1/personal/cases/{0}".format(case_id)
+        )
+        self.assertTrue(detail["case"]["document_available"])
+        # The same content-addressed file is reachable after a follow-up and reopen.
+        status, _headers, followed = self._json(
+            "POST",
+            "/api/v1/personal/cases/{0}/followup".format(case_id),
+            {"question": "再问一次"},
+            csrf=False,
+        )
+        self.assertEqual(status, 200, followed)
+        status, headers, raw = self._request(
+            "GET", "/api/v1/personal/cases/{0}/document".format(case_id)
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, HTML_DOCUMENT)
+
+    def test_pdf_original_is_served_as_pdf(self):
+        document = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+        status, _headers, created = self._create(
+            filename="公告 2026.pdf", content=document, content_type="application/pdf"
+        )
+        self.assertEqual(status, 200)
+        case_id = created["case"]["case_id"]
+        status, headers, raw = self._request(
+            "GET", "/api/v1/personal/cases/{0}/document".format(case_id)
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, document)
+        self.assertTrue(headers.get("Content-Type", "").startswith("application/pdf"))
+
+    def test_original_missing_metadata_is_not_found(self):
+        self.stub.document_dir = None
+        status, _headers, created = self._create()
+        self.assertEqual(status, 200)
+        case_id = created["case"]["case_id"]
+        status, _headers, payload = self._json(
+            "GET", "/api/v1/personal/cases/{0}/document".format(case_id)
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(payload["error"]["code"], "not_found")
+
+    def test_tampered_original_is_rejected(self):
+        status, _headers, created = self._create()
+        self.assertEqual(status, 200)
+        case_id = created["case"]["case_id"]
+        stored = list(self.documents_dir.iterdir())
+        self.assertEqual(len(stored), 1)
+        stored[0].write_bytes(b"tampered original")
+        status, _headers, payload = self._json(
+            "GET", "/api/v1/personal/cases/{0}/document".format(case_id)
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"]["code"], "file_validation")
 
     def test_follow_up_without_parent_uses_latest_version(self):
         _status, _headers, created = self._create()

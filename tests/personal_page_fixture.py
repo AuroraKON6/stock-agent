@@ -10,10 +10,12 @@ imported by production code.
 from __future__ import annotations
 
 import copy
+import hashlib
 import itertools
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
@@ -22,8 +24,10 @@ def _now() -> str:
 
 
 class StubPersonalResearch:
-    def __init__(self, *, xss: bool = False, result_error: str = "") -> None:
+    def __init__(self, *, xss: bool = False, result_error: str = "",
+                 document_dir: Optional[Path] = None) -> None:
         self._lock = threading.Lock()
+        self.document_dir = Path(document_dir) if document_dir else None
         self._counter = itertools.count(1)
         self._cases: Dict[str, Dict[str, Any]] = {}
         self.calls: List[Dict[str, Any]] = []
@@ -50,11 +54,25 @@ class StubPersonalResearch:
             self._raise_if_configured()
             case_id = "task_case_{0:04d}".format(next(self._counter))
             task_id = case_id + "_v1"
+            document_meta: Dict[str, Any] = {"filename": filename}
+            if self.document_dir is not None and document:
+                sha = hashlib.sha256(document).hexdigest()
+                suffix = Path(filename).suffix or ".bin"
+                self.document_dir.mkdir(parents=True, exist_ok=True)
+                path = self.document_dir / (sha + suffix)
+                path.write_bytes(document)
+                document_meta.update({"sha256": sha, "path": str(path)})
+                try:
+                    relative = path.resolve().relative_to(
+                        Path(store.db_path).resolve().parent)
+                    document_meta["relative_path"] = str(relative).replace("\\", "/")
+                except (ValueError, AttributeError, OSError):
+                    pass
             case = {
                 "case_id": case_id,
                 "symbol": symbol,
                 "question": question,
-                "document": {"filename": filename},
+                "document": document_meta,
                 "versions": [],
                 "pending": int(self.pending_polls),
                 "filenames": {task_id: filename},

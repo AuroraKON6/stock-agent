@@ -11,13 +11,15 @@ never touches the governance JSONL ledgers.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
 import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from .config import project_path
 from .models import now_iso
@@ -625,6 +627,17 @@ def _esc(value: str) -> str:
     )
 
 
+def _content_disposition(filename: str) -> str:
+    """RFC 5987 filename for a Chinese original; HTML stays text/plain."""
+
+    extension = Path(str(filename or "")).suffix
+    safe_extension = "".join(ch for ch in extension if ch.isascii() and (ch.isalnum() or ch == "."))
+    fallback = "announcement" + safe_extension
+    return "inline; filename=\"{0}\"; filename*=UTF-8''{1}".format(
+        fallback, quote(str(filename or "announcement"), safe="")
+    )
+
+
 def _is_loopback_host(host: str) -> bool:
     lowered = str(host or "").lower().split(":")[0]
     return lowered in {"127.0.0.1", "localhost", "[::1]", "::1"}
@@ -989,6 +1002,82 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
             if owned and store is not None:
                 store.close()
 
+    def _handle_personal_document(self, case_id: str) -> None:
+        """Serve the audited original through its case metadata.
+
+        personal_research owns the content-addressed store; this route only
+        reads the path/sha256 it records, verifies the digest and returns the
+        bytes. HTML is forced to text/plain (never an executable page).
+        """
+
+        if not self._personal_enabled():
+            self._send_json(404, {"status": "error", "error": {
+                "code": "not_found", "message": "个人模式未启用。", "retryable": False}})
+            return
+        from .personal_page import PersonalPageError, personal_limits
+
+        store = None
+        owned = False
+        try:
+            module = self._personal_module()
+            store, owned = self._personal_store()
+            payload = module.get_case(store, case_id=case_id)
+            document = payload.get("document") if isinstance(payload, dict) else None
+            if not isinstance(document, dict):
+                raise PersonalPageError("该案件没有可回查的原件。", code="not_found")
+            filename = str(document.get("filename") or "announcement")
+            expected_sha = str(document.get("sha256") or "")
+            root = Path(store.db_path).resolve().parent
+            candidates = []
+            if document.get("path"):
+                candidates.append(Path(str(document["path"])))
+            if document.get("relative_path"):
+                candidates.append(root / str(document["relative_path"]))
+            resolved: Optional[Path] = None
+            for candidate in candidates:
+                path = candidate if candidate.is_absolute() else root / candidate
+                try:
+                    path = path.resolve()
+                except OSError:
+                    continue
+                if path != root and root not in path.parents:
+                    continue
+                if path.is_file():
+                    resolved = path
+                    break
+            if resolved is None:
+                raise PersonalPageError("原件文件缺失，无法回查。", code="not_found")
+            data = resolved.read_bytes()
+            limit = int(personal_limits(self.server.board_config)["max_upload_bytes"])
+            if len(data) > limit:
+                raise PersonalPageError(
+                    "原件超过页面可回查大小上限。", code="file_validation", http_status=413
+                )
+            if expected_sha and hashlib.sha256(data).hexdigest() != expected_sha:
+                raise PersonalPageError(
+                    "原件摘要与案件记录不一致，拒绝返回。",
+                    code="file_validation",
+                    http_status=409,
+                )
+            content_type = (
+                "application/pdf"
+                if resolved.suffix.lower() == ".pdf"
+                else "text/plain; charset=utf-8"
+            )
+            self._send(200, data, content_type, extra_headers={
+                "Content-Disposition": _content_disposition(filename),
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+            })
+        except KeyError:
+            self._send_personal_error(PersonalPageError("案件不存在。", code="not_found"))
+        except Exception as exc:
+            self._send_personal_error(exc)
+        finally:
+            if owned and store is not None:
+                store.close()
+
     def _handle_personal_create(self) -> None:
         if not self._personal_enabled():
             self._send_json(404, {"status": "error", "error": {
@@ -1228,6 +1317,10 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
             self._handle_personal_list()
             return
         if parsed.path.startswith("/api/v1/personal/cases/"):
+            document_case = self._personal_case_id(parsed.path, suffix="/document")
+            if document_case:
+                self._handle_personal_document(document_case)
+                return
             case_id = self._personal_case_id(parsed.path)
             if not case_id:
                 self._send_json(404, {"status": "error", "error": {

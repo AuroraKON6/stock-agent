@@ -103,7 +103,9 @@ def main() -> int:
 
             module.get_case = delayed_get_case
     else:
-        module = StubPersonalResearch(xss=args.xss)
+        module = StubPersonalResearch(
+            xss=args.xss, document_dir=state / "documents"
+        )
         module.pending_polls = max(0, int(args.pending_polls))
         if args.race:
             module.slow_symbols = {"600519"}
