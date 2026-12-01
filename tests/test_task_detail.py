@@ -93,6 +93,57 @@ class TaskDetailTestCase(unittest.TestCase):
         self.assertEqual(detail["research_rounds"][0]["intent_results"][0]["action"],
                          "read_public_quote_snapshot")
 
+    def test_detail_reads_stop_gate_and_dispatch_state_from_the_persisted_row(self):
+        task = self.make_task()
+        claimed = self.store.claim_next("w1")
+        self.store.mark_running(task["task_id"], worker_id="w1",
+                                fencing_token=claimed["fencing_token"],
+                                expected_version=claimed["version"])
+        stopped = {
+            "mode": "live", "called": False, "rounds": [], "context_rounds": [],
+            "governance": {"gate": "llm_governance", "decision": "approved"},
+            "stop": {"gate": "external_minimization", "decision": "denied",
+                     "reason": "local_path", "round": 1},
+            "dispatch": {"round": 1, "state": "not_dispatched",
+                         "rounds": [{"round": 1, "state": "not_dispatched",
+                                     "reserved": False, "attempt_id": ""}]},
+            "error": "outbound payload failed the external minimization gate: local path",
+        }
+        self.store.mark_blocked(task["task_id"], worker_id="w1",
+                                fencing_token=claimed["fencing_token"],
+                                error=stopped["error"], model_call=stopped)
+        # A fresh handle: the detail is re-read from the persisted row.
+        fresh = TaskStore(self.config["task_runtime"]["db_path"])
+        self.addCleanup(fresh.close)
+        detail = task_detail(fresh, task["task_id"], config=self.config)
+        projected = detail["model_call"]
+        self.assertEqual(projected["governance"], stopped["governance"])
+        self.assertEqual(projected["stop"], stopped["stop"])
+        self.assertEqual(projected["dispatch"], stopped["dispatch"])
+        self.assertIs(projected["called"], False)
+        self.assertEqual(projected["error"], stopped["error"])
+
+    def test_detail_degrades_missing_stop_and_dispatch_for_old_records(self):
+        task = self.make_task()
+        claimed = self.store.claim_next("w1")
+        self.store.mark_running(task["task_id"], worker_id="w1",
+                                fencing_token=claimed["fencing_token"],
+                                expected_version=claimed["version"])
+        legacy = {"mode": "live", "called": False, "rounds": [], "context_rounds": [],
+                  "governance": {"gate": "llm_governance", "decision": "approved"},
+                  "error": "outbound payload failed the external minimization gate: local path"}
+        self.store.mark_blocked(task["task_id"], worker_id="w1",
+                                fencing_token=claimed["fencing_token"],
+                                error=legacy["error"], model_call=legacy)
+        fresh = TaskStore(self.config["task_runtime"]["db_path"])
+        self.addCleanup(fresh.close)
+        detail = task_detail(fresh, task["task_id"], config=self.config)
+        projected = detail["model_call"]
+        self.assertEqual(projected["governance"], legacy["governance"])
+        self.assertEqual(projected["stop"], {})
+        self.assertEqual(projected["dispatch"], {})
+        self.assertEqual(projected["error"], legacy["error"])
+
     def test_detail_read_only_and_unknown_task_rejected(self):
         from stock_agent.task_runtime import TaskRuntimeError
 
@@ -137,6 +188,8 @@ class TaskDetailTestCase(unittest.TestCase):
             payload = json.loads(response.read().decode("utf-8"))
         self.assertEqual(payload["task_id"], task["task_id"])
         self.assertIn("research_rounds", payload)
+        self.assertIn("stop", payload["model_call"])
+        self.assertIn("dispatch", payload["model_call"])
         with self.assertRaises(urllib.error.HTTPError) as raised:
             urllib.request.urlopen(
                 "http://127.0.0.1:{0}/api/v1/tasks/task_missing".format(port), timeout=5)
@@ -158,6 +211,8 @@ class TaskDetailTestCase(unittest.TestCase):
             main()
         payload = json.loads(captured.getvalue().split("consumption_ledger:")[0])
         self.assertEqual(payload["task_id"], task["task_id"])
+        self.assertIn("stop", payload["model_call"])
+        self.assertIn("dispatch", payload["model_call"])
 
 
 if __name__ == "__main__":
