@@ -425,6 +425,31 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertEqual(claimed["task_id"], old["task_id"],
                          "个人版本恢复后不得进入旧队列")
 
+    def test_value_assertion_whitelist_and_metric_nouns(self):
+        from stock_agent.personal_research import (
+            _metric_name_is_affirmative, _value_assertions_affirmative)
+
+        self.assertTrue(_value_assertions_affirmative("实际税负为10%"))
+        self.assertTrue(_value_assertions_affirmative(
+            "本次每股0.79元（含税）"))
+        self.assertTrue(_value_assertions_affirmative(
+            "本次每股0.79元，全年每股1.00元"))
+        for text in (
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者排除在10%税率之外",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者在10%税率之外",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者实际税负为10%，该档不适用",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者免缴10%税款",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者拒绝10%税率",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者否认10%的适用",
+        ):
+            self.assertFalse(_value_assertions_affirmative(text), text)
+        self.assertTrue(_metric_name_is_affirmative(
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者实际税负"))
+        self.assertFalse(_metric_name_is_affirmative(
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者除外"))
+        self.assertFalse(_metric_name_is_affirmative(
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者排除在外"))
+
     def test_predicate_negation_scan_blocks_numeric_claims(self):
         from stock_agent.personal_research import _predicate_negated
 

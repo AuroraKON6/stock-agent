@@ -953,6 +953,8 @@ def _qualifier_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]
 
 def _claim_supported(text: str,
                      evidence: List[Dict[str, str]]) -> Tuple[bool, str]:
+    if _has_value_number(text) and not _value_assertions_affirmative(text):
+        return False, "结论不是肯定等值/归属（含附加谓语或排除措辞）"
     if _predicate_negated(text):
         return False, "结论的数值说明含否定/排除语素，无法确认其成立"
     # 适用范围条件（可能来自上一页/前一小节）也是引文证据的一部分：
@@ -1145,6 +1147,72 @@ def _predicate_negated(text: str, *, require_number: bool = True) -> bool:
                for morpheme in _PREDICATE_NEGATION_MORPHEMES):
             return True
     return False
+
+
+_METRIC_NOUNS = (
+    "税负", "税率", "红利", "股息", "派息", "分红", "金额", "总额",
+    "收入", "利润", "净利率", "毛利率", "现金流", "成本", "费用",
+    "股本", "市值", "收益", "比率", "比例", "净值", "资产", "负债",
+    "每股", "EPS", "EBITDA",
+)
+
+
+def _value_positions(text: str) -> List[Dict[str, Any]]:
+    """带单位的数值位置（百分比/货币/股数），条件里的 1个月/1年 不算。"""
+    values: List[Dict[str, Any]] = []
+    for match in _NUMBER_RE.finditer(text):
+        unit = _unit_after(text, match.end())
+        if unit in _UNIT_TOKENS:
+            values.append({"start": match.start(), "end": match.end(),
+                           "unit": unit})
+    return values
+
+
+def _strip_trailing_qualifiers(text: str) -> str:
+    """去掉值后面的「（含税）」等括号限定与句末标点。"""
+    text = text.strip().rstrip("，,。；;、 \t\n")
+    while text:
+        match = re.search(r"[（(][^（）()]*[）)]$", text)
+        if match is None:
+            break
+        text = text[:match.start()].rstrip("，,。；;、 \t\n")
+    return text
+
+
+def _value_assertions_affirmative(text: str) -> bool:
+    """白名单模板：每个分句都要有带单位的数值，且最后一个数值必须收尾。
+
+    数值之后只允许「（含税）」这类括号限定；任何附加谓语/分句（之外、
+    除外、税款、税率、该档不适用…）都不在模板内，按证据不足处理。
+    """
+    saw_value = False
+    for clause in re.split(r"[，。；\n！？、：:]", str(text)):
+        if not clause.strip():
+            continue
+        values = _value_positions(clause)
+        if not values:
+            return False
+        last = values[-1]
+        suffix = clause[last["end"]:].lstrip()
+        if suffix.startswith(last["unit"]):
+            suffix = suffix[len(last["unit"]):]
+        if _strip_trailing_qualifiers(suffix):
+            return False
+        saw_value = True
+    return saw_value
+
+
+def _has_value_number(text: str) -> bool:
+    return bool(_value_positions(str(text)))
+
+
+def _metric_name_is_affirmative(name: str) -> bool:
+    """指标名必须是名词短语（含指标名词）；ASCII 名称沿用现有路径。"""
+    if not name:
+        return False
+    if re.search(r"[A-Za-z]", name):
+        return True
+    return any(noun in name for noun in _METRIC_NOUNS)
 
 
 def _trailing_condition_of(prefix: str) -> str:
@@ -1352,6 +1420,11 @@ def _metric_fact_candidates(metric: Dict[str, Any],
               if any(member in name for member in group)]
     candidates: List[Dict[str, Any]] = []
     metric_text = name + " " + str(metric.get("period") or "")
+    if not _metric_name_is_affirmative(name):
+        return []
+    if _has_value_number(metric_text) and not _value_assertions_affirmative(
+            metric_text):
+        return []
     if _predicate_negated(metric_text, require_number=False):
         return []
     for fact in facts:
