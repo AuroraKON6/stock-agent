@@ -193,6 +193,118 @@ def _pdf_case(checks: List[Dict[str, Any]]) -> Dict[str, Any]:
             store.close()
 
 
+def _cid_pdf_case(checks: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """CID/Type0 + ToUnicode 文本层 PDF：真实中文公告的字体形态。"""
+    cid_pdf = fixtures.build_cid_pdf([
+        "每股现金红利0.79元（含税）",
+        "第二页风险提示：数据未经审计",
+    ])
+    payload = {
+        "analysis": [{"text": "每股分红 0.79 元", "citation_ids": ["c1"]},
+                     {"text": "数据未经审计", "citation_ids": ["c2"]}],
+        "counterevidence": [{"text": "预告数据未经审计", "citation_ids": ["c2"]}],
+        "citations": [
+            {"id": "c1", "quote": "每股现金红利0.79元（含税）"},
+            {"id": "c2", "quote": "第二页风险提示：数据未经审计"},
+        ],
+        "metrics": [{"name": "每股现金红利", "value": 0.79, "unit": "元",
+                     "period": "2025年年度", "citation_id": "c1"}],
+    }
+    with tempfile.TemporaryDirectory() as temporary:
+        store = TaskStore(Path(temporary) / "tasks.sqlite3")
+        try:
+            detail = open_case(
+                store, config={"llm_agent": {"enabled": True},
+                               "personal_research": {
+                                   "model_client": fixtures.FakeClient([payload]),
+                                   "daily_model_call_limit": 5,
+                                   "model_timeout_seconds": 15}},
+                symbol="600900", question="每股分红多少",
+                filename="cid-announcement.pdf", document=cid_pdf)
+            result = detail["versions"][0]["result"]
+            samples = _result_samples(result)
+            locators = [citation["locator"] for citation in samples["citations"]]
+            _check(checks, "cid_pdf_tounicode_parser",
+                   result["document"]["parser_version"] == "personal-pdf-text-v1",
+                   result["document"]["parser_version"])
+            _check(checks, "cid_pdf_physical_pages",
+                   [locator["number"] for locator in locators] == [1, 2],
+                   json.dumps(locators, ensure_ascii=False))
+            _check(checks, "cid_pdf_chinese_text",
+                   "每股现金红利0.79元（含税）" in
+                   (samples["citations"][0]["source_text"] or "") and
+                   "（出处：cid-announcement.pdf 第1页）" in samples["analysis"][0],
+                   samples["analysis"][0])
+            return {"case_id": detail["case_id"],
+                    "physical_pages": [locator["number"] for locator in locators],
+                    "sample": samples}
+        finally:
+            store.close()
+
+
+def _real_pdf_case(checks: List[Dict[str, Any]], path: Path) -> Dict[str, Any]:
+    """长江电力 2026-027 真实公告（4 页，132,408 字节）的复跑验收。"""
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    _check(checks, "real_pdf_sha256",
+           digest == "e313badb273b2e50b3a3c24d71103829d36e84b386b1dba8a504a57cd6e9830f",
+           digest)
+    payload = {
+        "analysis": [
+            {"text": "公司每股派发现金红利 0.79 元（含税）", "citation_ids": ["c1"]},
+            {"text": "境外投资者税后每股 0.711 元", "citation_ids": ["c2"]},
+        ],
+        "counterevidence": [
+            {"text": "差异化分红送转：否", "citation_ids": ["c3"]},
+        ],
+        "citations": [
+            {"id": "c1", "quote": "A股每股现金红利0.79元（含税）"},
+            {"id": "c2", "quote": "税后每股实际派发现金红利为0.711元"},
+            {"id": "c3", "quote": "差异化分红送转： 否"},
+        ],
+        "metrics": [
+            {"name": "每股现金红利", "value": 0.79, "unit": "元",
+             "period": "2025年年度", "citation_id": "c1"},
+            {"name": "沪股通税后每股红利", "value": 0.711, "unit": "元",
+             "period": "2025年年度", "citation_id": "c2"},
+        ],
+    }
+    with tempfile.TemporaryDirectory() as temporary:
+        store = TaskStore(Path(temporary) / "tasks.sqlite3")
+        try:
+            detail = open_case(
+                store, config={"llm_agent": {"enabled": True},
+                               "personal_research": {
+                                   "model_client": fixtures.FakeClient([payload]),
+                                   "daily_model_call_limit": 5,
+                                   "model_timeout_seconds": 20}},
+                symbol="600900",
+                question="这份权益分派公告的每股分红是多少？",
+                filename="600900-2026-027-权益分派实施公告.PDF", document=data)
+            version = detail["versions"][0]
+            _check(checks, "real_pdf_case_succeeded",
+                   version["status"] == "succeeded", version["error"])
+            result = version["result"]
+            citations = {citation["id"]: citation
+                         for citation in result["citations"]}
+            _check(checks, "real_pdf_page1_amount",
+                   citations["c1"]["verified"] and
+                   citations["c1"]["locator"]["number"] == 1,
+                   json.dumps(citations["c1"]["locator"], ensure_ascii=False))
+            _check(checks, "real_pdf_page3_condition",
+                   citations["c2"]["verified"] and
+                   citations["c2"]["locator"]["number"] == 3,
+                   json.dumps(citations["c2"]["locator"], ensure_ascii=False))
+            _check(checks, "real_pdf_metric_from_python",
+                   result["metrics"][0]["value"] == 0.79,
+                   "每股现金红利={0}".format(result["metrics"][0]["value"]))
+            return {"path": str(path), "sha256": digest,
+                    "page_count": result["document"]["segment_count"],
+                    "sample": _result_samples(result)}
+        finally:
+            store.close()
+
+
 def _quota_case(checks: List[Dict[str, Any]]) -> Dict[str, Any]:
     with tempfile.TemporaryDirectory() as temporary:
         store = TaskStore(Path(temporary) / "tasks.sqlite3")
@@ -249,6 +361,12 @@ def _timeout_case(checks: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--real-pdf", type=Path, default=None,
+                        help="长江电力 2026-027 官方 PDF 路径（可选，复跑真实原件）")
+    arguments = parser.parse_args()
     os.environ.setdefault("LLM_API_KEY", SECRET)
     checks: List[Dict[str, Any]] = []
     report: Dict[str, Any] = {
@@ -267,6 +385,9 @@ def main() -> int:
     try:
         report["html_case"] = _html_case(checks)
         report["pdf_case"] = _pdf_case(checks)
+        report["cid_pdf_case"] = _cid_pdf_case(checks)
+        if arguments.real_pdf is not None:
+            report["real_pdf_case"] = _real_pdf_case(checks, arguments.real_pdf)
         report["quota"] = _quota_case(checks)
         report["timeout"] = _timeout_case(checks)
     except Exception as exc:  # 验收脚本本身出错也要给出可读报告

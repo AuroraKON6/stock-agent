@@ -28,12 +28,16 @@
   未显式配置模型时只记录失败版本，不会发起调用；错误信息不含凭据。
 - 原件按 sha256 内容寻址保存在 TaskStore 同目录的 ``personal_documents/``，
   案件详情给出路径与摘要，重开数据库后仍可回查；引用带文件名、物理页/段落
-  编号与原文片段。
+  编号与原文片段。文本层 PDF 优先走机构冻结的 ``pdf-text-v1``；遇到中文公告
+  常见的 CID/Type0 + ToUnicode 字体时，由 :mod:`stock_agent.personal_pdf`
+  按物理页解码（扫描件仍显式报错，不做 OCR）。
 
 配置与默认值（全部为有限值，不含密钥本身）：
 
 - ``llm_agent.base_url`` / ``llm_agent.model`` / ``llm_agent.enabled``：沿用
   本地既有模型配置；环境变量 ``LLM_BASE_URL`` / ``LLM_MODEL`` 可覆盖。
+- ``llm_agent.reasoning_effort``：可选；设置后随请求发送（本机 Ollama
+  qwen3 需要 ``none`` 才返回正文），未设置时请求体保持原样。
 - 密钥环境变量：``LLM_API_KEY``（通用）或 ``DEEPSEEK_API_KEY``（base_url 含
   deepseek 时优先）；密钥只进 Authorization 请求头，不进任务、结果或错误。
 - ``personal_research.daily_model_call_limit``：默认 20，必须 >=1（0 不是
@@ -66,6 +70,7 @@ from .evidence_parsing import _BLOCK_TAGS, _DROP_CONTENT_TAGS, extract_body
 from .fact_calculators import FactCalculationError, execute_operation
 from .facts_service import FactVerificationError, verify_computed_fact
 from .llm_agent import _read_json_response_with_deadline, _select_api_key
+from .personal_pdf import extract_pdf_text_personal
 from .task_runtime import TaskStore
 from .task_runtime.store import STATUS_LEASED, STATUS_QUEUED, TaskRuntimeError
 
@@ -172,8 +177,12 @@ def _llm_settings(config: Dict[str, Any]) -> Dict[str, Any]:
     # 密钥只在内存中用于请求头，绝不写入任务、结果、日志或错误消息。
     api_key = _select_api_key(base_url)
     enabled = llm.get("enabled") is True
+    # 本地 Ollama 的 qwen3 需要显式 reasoning_effort=none 才返回正文；只在
+    # 配置里设置了该字段时发送，其它兼容端点保持各自原有请求。
+    reasoning_effort = str(llm.get("reasoning_effort") or "").strip()
     return {"base_url": base_url, "model": model, "api_key": api_key,
-            "enabled": enabled, "configured": enabled and bool(api_key)}
+            "enabled": enabled, "configured": enabled and bool(api_key),
+            "reasoning_effort": reasoning_effort}
 
 
 # --------------------------------------------------------------------------- #
@@ -309,11 +318,25 @@ def _parse_failure_message(parsed: Dict[str, Any]) -> str:
 
 
 def _parse_document(document: bytes) -> Dict[str, Any]:
-    """解析原件为可回查的段落/页片段；失败是明确拒绝，不返回空文本。"""
+    """解析原件为可回查的段落/页片段；失败是明确拒绝，不返回空文本。
+
+    PDF 先走机构冻结的 ``extract_body``（简单字体子集）；当它因 CID/Type0 等
+    受支持范围外的字体拒绝时，个人入口再用 ``personal_pdf`` 的 ToUnicode
+    解码层按物理页重试 —— 旧解析器与机构模块不改，扫描件仍显式报错。
+    """
     parsed = extract_body(document)
     status = str(parsed.get("status") or "")
     if status != "ok":
-        raise PersonalResearchError(_parse_failure_message(parsed))
+        fmt = str(parsed.get("detected_format") or "")
+        if fmt == "pdf" and status == "unsupported_pdf_feature":
+            fallback = extract_pdf_text_personal(document)
+            if str(fallback.get("status") or "") == "ok":
+                parsed = fallback
+                status = "ok"
+            else:
+                raise PersonalResearchError(_parse_failure_message(fallback))
+        else:
+            raise PersonalResearchError(_parse_failure_message(parsed))
     fmt = str(parsed.get("detected_format") or "text")
     if fmt == "pdf":
         pages = parsed.get("pages") or []
@@ -480,6 +503,8 @@ def _http_completion(request: Dict[str, Any]) -> Dict[str, Any]:
         ],
         "response_format": {"type": "json_object"},
     }
+    if str(request.get("reasoning_effort") or ""):
+        body["reasoning_effort"] = str(request["reasoning_effort"])
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     http_request = urllib.request.Request(
         base_url + "/chat/completions",
@@ -533,6 +558,8 @@ def _invoke_model(llm: Dict[str, Any], options: Dict[str, Any], *,
         "system_prompt": system_prompt,
         "user_content": user_content,
     }
+    if llm.get("reasoning_effort"):
+        request["reasoning_effort"] = llm["reasoning_effort"]
     client: Optional[Callable[[Dict[str, Any]], Any]] = options.get("model_client")
     try:
         if client is None:

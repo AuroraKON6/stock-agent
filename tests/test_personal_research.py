@@ -62,6 +62,69 @@ def build_pdf(pages):
     return bytes(out)
 
 
+def build_cid_pdf(pages):
+    """构造真实公告常见的 Identity-H + ToUnicode 文本层 PDF。
+
+    每个中文字符是一个 2 字节 CID，ToUnicode 的 bfchar 把它映射回 Unicode；
+    冻结的 ``pdf-text-v1`` 会因 /Type0 拒绝，个人入口的 CID 解码层负责解析。
+    """
+    characters = []
+    for text in pages:
+        for char in text:
+            if char not in characters:
+                characters.append(char)
+    codes = {char: index + 1 for index, char in enumerate(characters)}
+    cmap_lines = ["/CIDInit /ProcSet findresource begin",
+                  "12 dict begin", "begincmap",
+                  "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) "
+                  "/Supplement 0 >> def",
+                  "/CMapName /Adobe-Identity-UCS def",
+                  "/CMapType 2 def",
+                  "/WMode 0 def",
+                  "1 begincodespacerange", "<0000> <FFFF>", "endcodespacerange",
+                  "{0} beginbfchar".format(len(characters))]
+    for char in characters:
+        cmap_lines.append("<{0:04X}> <{1}>".format(
+            codes[char], char.encode("utf-16-be").hex().upper()))
+    cmap_lines += ["endbfchar", "endcmap",
+                   "CMapName currentdict /CMap defineresource pop", "end", "end"]
+    cmap_stream = ("\n".join(cmap_lines)).encode("latin-1")
+
+    page_count = len(pages)
+    font_id = 2 + page_count * 2
+    cid_font_id = font_id + 1
+    cmap_id = font_id + 2
+    objects = [b"<< /Type /Pages /Kids [" + b" ".join(
+        "{0} 0 R".format(index + 2).encode() for index in range(page_count))
+        + "] /Count {0} >>".format(page_count).encode()]
+    for index in range(page_count):
+        contents_id = page_count + 2 + index
+        objects.append(
+            ("<< /Type /Page /Parent 1 0 R /Resources << /Font << /F1 {0} 0 R >> >> "
+             "/Contents {1} 0 R /MediaBox [0 0 612 792] >>").format(
+                 font_id, contents_id).encode())
+    for text in pages:
+        hex_codes = "".join("{0:04X}".format(codes[char]) for char in text)
+        stream = ("BT /F1 12 Tf 72 720 Td <{0}> Tj ET".format(hex_codes)).encode()
+        objects.append(b"<< /Length " + str(len(stream)).encode()
+                       + b" >>\nstream\n" + stream + b"\nendstream")
+    objects.append(
+        ("<< /Type /Font /Subtype /Type0 /BaseFont /TestCJK /Encoding /Identity-H "
+         "/DescendantFonts [{0} 0 R] /ToUnicode {1} 0 R >>").format(
+             cid_font_id, cmap_id).encode())
+    objects.append(
+        (b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestCJK "
+         b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+         b"/DW 1000 >>"))
+    objects.append(b"<< /Length " + str(len(cmap_stream)).encode()
+                   + b" >>\nstream\n" + cmap_stream + b"\nendstream")
+    out = bytearray(b"%PDF-1.7\n")
+    for number, body in enumerate(objects, start=1):
+        out += "{0} 0 obj\n".format(number).encode() + body + b"\nendobj\n"
+    out += b"trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    return bytes(out)
+
+
 def html_payload(analysis=("收入保持增长", "净利润保持增长"),
                  counterevidence=("数据未经审计",),
                  quotes=None, metrics=None):
@@ -252,6 +315,87 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertIn("（出处：results.pdf 第2页）", result["analysis"][1])
         self.assertEqual(result["metrics"][0]["value"], 120.5)
         self.assertEqual(result["metrics"][0]["locator"]["kind"], "pdf_page")
+
+    def test_cid_type0_pdf_is_parsed_with_physical_pages(self):
+        cid_pdf = build_cid_pdf([
+            "每股现金红利0.79元（含税）",
+            "第二页风险提示：数据未经审计",
+        ])
+        payload = {
+            "analysis": [{"text": "每股分红 0.79 元", "citation_ids": ["c1"]},
+                         {"text": "数据未经审计", "citation_ids": ["c2"]}],
+            "counterevidence": [{"text": "预告数据未经审计", "citation_ids": ["c2"]}],
+            "citations": [
+                {"id": "c1", "quote": "每股现金红利0.79元（含税）"},
+                {"id": "c2", "quote": "第二页风险提示：数据未经审计"},
+            ],
+            "metrics": [{"name": "每股现金红利", "value": 0.79, "unit": "元",
+                         "period": "2025年年度", "citation_id": "c1"}],
+        }
+        detail = open_case(self.store, config=self.config(FakeClient([payload])),
+                           symbol="600900", question="每股分红多少",
+                           filename="cid-announcement.pdf", document=cid_pdf)
+        version = detail["versions"][0]
+        self.assertEqual(version["status"], "succeeded", version["error"])
+        result = version["result"]
+        self.assertEqual(result["document"]["parser_version"],
+                         "personal-pdf-text-v1")
+        citations = {citation["id"]: citation for citation in result["citations"]}
+        self.assertTrue(citations["c1"]["verified"])
+        self.assertEqual(citations["c1"]["locator"]["number"], 1)
+        self.assertEqual(citations["c2"]["locator"]["number"], 2)
+        self.assertIn("（出处：cid-announcement.pdf 第1页）", result["analysis"][0])
+        self.assertEqual(result["metrics"][0]["value"], 0.79)
+
+    def test_pdf_without_text_layer_is_rejected(self):
+        scanned = (b"%PDF-1.7\n1 0 obj\n<</Type/XObject/Subtype/Image"
+                   b"/Width 1/Height 1>>\nendobj\ntrailer\n<<>>")
+        with self.assertRaises(PersonalResearchError) as caught:
+            open_case(self.store, config=self.config(FakeClient([html_payload()])),
+                      symbol="600900", question="扫描件",
+                      filename="scanned.pdf", document=scanned)
+        self.assertIn("OCR", str(caught.exception))
+
+    @unittest.skipUnless(os.environ.get("PERSONAL_RESEARCH_REAL_PDF"),
+                         "set PERSONAL_RESEARCH_REAL_PDF to the official annoucement")
+    def test_real_cid_announcement_when_available(self):
+        from stock_agent.personal_research import _parse_document
+
+        data = Path(os.environ["PERSONAL_RESEARCH_REAL_PDF"]).read_bytes()
+        self.assertEqual(
+            hashlib.sha256(data).hexdigest(),
+            "e313badb273b2e50b3a3c24d71103829d36e84b386b1dba8a504a57cd6e9830f")
+        parsed = _parse_document(data)
+        self.assertEqual(parsed["format"], "pdf")
+        self.assertEqual(parsed["parser_version"], "personal-pdf-text-v1")
+        self.assertEqual([segment["number"] for segment in parsed["segments"]],
+                         [1, 2, 3, 4])
+        page1 = parsed["segments"][0]["text"]
+        page3 = parsed["segments"][2]["text"]
+        self.assertIn("A股每股现金红利0.79元（含税）", page1)
+        self.assertIn("税后每股实际派发现金红利为0.711元", page3)
+        payload = {
+            "analysis": [{"text": "每股派现 0.79 元", "citation_ids": ["c1"]},
+                         {"text": "境外投资者税后 0.711 元", "citation_ids": ["c2"]}],
+            "counterevidence": [{"text": "差异化分红送转：否", "citation_ids": ["c3"]}],
+            "citations": [
+                {"id": "c1", "quote": "A股每股现金红利0.79元（含税）"},
+                {"id": "c2", "quote": "税后每股实际派发现金红利为0.711元"},
+                {"id": "c3", "quote": "差异化分红送转： 否"},
+            ],
+            "metrics": [{"name": "每股现金红利", "value": 0.79, "unit": "元",
+                         "period": "2025年年度", "citation_id": "c1"}],
+        }
+        detail = open_case(self.store, config=self.config(FakeClient([payload])),
+                           symbol="600900", question="分红方案",
+                           filename="600900-2026-027.PDF", document=data)
+        version = detail["versions"][0]
+        self.assertEqual(version["status"], "succeeded", version["error"])
+        citations = {citation["id"]: citation
+                     for citation in version["result"]["citations"]}
+        self.assertEqual(citations["c1"]["locator"]["number"], 1)
+        self.assertEqual(citations["c2"]["locator"]["number"], 3)
+        self.assertTrue(citations["c3"]["verified"])
 
     def test_quota_rejects_second_call_and_client_is_called_once(self):
         client = FakeClient([html_payload()])
@@ -505,14 +649,19 @@ class RealClientBoundaryTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=5)
 
-    def config(self, *, timeout=5):
-        return {"llm_agent": {"enabled": True, "base_url": self.base_url,
-                              "model": "local-test-model"},
+    def config(self, *, timeout=5, reasoning_effort=None):
+        llm = {"enabled": True, "base_url": self.base_url,
+               "model": "local-test-model"}
+        if reasoning_effort is not None:
+            llm["reasoning_effort"] = reasoning_effort
+        return {"llm_agent": llm,
                 "personal_research": {"daily_model_call_limit": 3,
                                       "model_timeout_seconds": timeout}}
 
     def test_real_client_request_shape_and_no_secret_in_detail(self):
-        detail = open_case(self.store, config=self.config(), symbol="600000",
+        detail = open_case(self.store,
+                           config=self.config(reasoning_effort="none"),
+                           symbol="600000",
                            question="首问", filename="announcement.html",
                            document=HTML_FIXTURE.encode("utf-8"))
         self.assertEqual(detail["versions"][0]["status"], "succeeded")
@@ -523,6 +672,7 @@ class RealClientBoundaryTests(unittest.TestCase):
         request_body = json.loads(record["body"].decode("utf-8"))
         self.assertEqual(request_body["model"], "local-test-model")
         self.assertEqual(request_body["response_format"], {"type": "json_object"})
+        self.assertEqual(request_body["reasoning_effort"], "none")
         self.assertEqual(request_body["messages"][0]["role"], "system")
         self.assertEqual(request_body["messages"][1]["role"], "user")
         self.assertIn("120.5", request_body["messages"][1]["content"])
@@ -532,6 +682,14 @@ class RealClientBoundaryTests(unittest.TestCase):
         blob = json.dumps(detail, ensure_ascii=False)
         self.assertNotIn(SECRET, blob)
         self.assertNotIn("Bearer", blob)
+
+    def test_reasoning_effort_is_omitted_when_not_configured(self):
+        detail = open_case(self.store, config=self.config(), symbol="600000",
+                           question="首问", filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        self.assertEqual(detail["versions"][0]["status"], "succeeded")
+        request_body = json.loads(_CaptureHandler.records[0]["body"].decode("utf-8"))
+        self.assertNotIn("reasoning_effort", request_body)
 
     def test_real_client_timeout_is_readable_and_secret_free(self):
         _CaptureHandler.delay_seconds = 2.5
