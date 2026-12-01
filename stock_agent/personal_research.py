@@ -349,14 +349,18 @@ def _parse_document(document: bytes) -> Dict[str, Any]:
         else:
             raise PersonalResearchError(_parse_failure_message(parsed))
     fmt = str(parsed.get("detected_format") or "text")
+    page_count = 0
+    unreadable_pages: List[int] = []
     if fmt == "pdf":
         pages = parsed.get("pages") or []
+        page_count = int(parsed.get("page_count") or len(pages))
         segments: List[Dict[str, Any]] = []
         for page in pages:
             text = str(page.get("text") or "")
-            if not text.strip():
-                continue
             number = int(page.get("page") or (len(segments) + 1))
+            if not text.strip():
+                unreadable_pages.append(number)
+                continue
             segments.append({"kind": "pdf_page", "number": number, "text": text,
                              "text_incomplete": bool(
                                  page.get("text_incomplete"))})
@@ -386,6 +390,8 @@ def _parse_document(document: bytes) -> Dict[str, Any]:
         parser_version = str(parsed.get("parser_version") or "")
     return {"format": fmt, "parser_version": parser_version,
             "segment_kind": segment_kind, "segments": segments,
+            "page_count": page_count,
+            "unreadable_pages": unreadable_pages,
             "incomplete_pages": [segment["number"] for segment in segments
                                  if segment.get("text_incomplete")]}
 
@@ -435,6 +441,8 @@ def _store_document(store: TaskStore, document: bytes, *, parsed: Dict[str, Any]
         "parser_version": parsed["parser_version"],
         "segment_kind": parsed["segment_kind"],
         "segment_count": len(parsed["segments"]),
+        "page_count": parsed.get("page_count") or 0,
+        "unreadable_pages": parsed.get("unreadable_pages") or [],
         "incomplete_pages": parsed.get("incomplete_pages") or [],
         "path": str(path),
         "relative_path": "{0}/{1}".format(DOCUMENT_STORE_DIR, sha),
@@ -599,6 +607,8 @@ def _build_user_prompt(*, symbol: str, question: str, parsed: Dict[str, Any],
         used += len(line)
     if truncated:
         lines.append("（原文过长，后续内容已省略）")
+    for number in parsed.get("unreadable_pages") or []:
+        lines.append("（第{0}页没有可读文本，未列入可引用原文）".format(number))
     lines.append("")
     lines.append(
         "请返回严格 JSON：\n"
@@ -859,6 +869,8 @@ _SUBJECT_MARKERS = (
     ("境内个人", "domestic_individual"), ("自然人股东", "domestic_individual"),
     ("证券投资基金", "domestic_individual"), ("个人投资者", "domestic_individual"),
     ("全球存托凭证", "gdr"), ("GDR", "gdr"),
+    ("所有股东", "all_shareholders"), ("全体股东", "all_shareholders"),
+    ("全部股东", "all_shareholders"),
     ("其他投资者", "other"),
 )
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -518,6 +519,51 @@ class PersonalResearchCaseTests(unittest.TestCase):
                          "元")
         self.assertIn("（出处：dividends.html 第1段、第2段）", result["analysis"][0])
 
+    def test_mixed_pdf_surfaces_image_only_physical_page(self):
+        if not _pypdf_available():
+            self.skipTest("pypdf 6.21.4 is not installed in this interpreter")
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import DecodedStreamObject, NameObject
+
+        reader = PdfReader(io.BytesIO(build_objstm_pdf()), strict=True)
+        writer = PdfWriter()
+        writer.add_page(reader.pages[0])
+        scan = writer.add_blank_page(width=595, height=842)
+        contents = DecodedStreamObject()
+        contents.set_data(b"q 200 0 0 200 50 50 cm BI /W 1 /H 1 /BPC 8 "
+                          b"/CS /G /F /AHx ID 00> EI Q")
+        scan[NameObject("/Contents")] = writer._add_object(contents)
+        writer.add_page(reader.pages[1])
+        output = io.BytesIO()
+        writer.write(output)
+        mixed = output.getvalue()
+        payload = {
+            "analysis": [{"text": "Revenue is 12 yuan.", "citation_ids": ["p1"]},
+                         {"text": "Cash dividend is 3 yuan.", "citation_ids": ["p3"]}],
+            "counterevidence": [],
+            "citations": [
+                {"id": "p1", "quote": "Revenue is 12 yuan."},
+                {"id": "p3", "quote": "Cash dividend is 3 yuan."},
+            ],
+            "metrics": [{"name": "dividend", "value": 3, "unit": "yuan",
+                         "citation_id": "p3"}],
+        }
+        detail = open_case(self.store, config=self.config(FakeClient([payload])),
+                           symbol="600900", question="混合扫描页",
+                           filename="mixed.pdf", document=mixed)
+        detail_document = detail["document"]
+        self.assertEqual(detail_document["page_count"], 3)
+        self.assertEqual(detail_document["segment_count"], 2)
+        self.assertEqual(detail_document["unreadable_pages"], [2])
+        self.assertEqual(detail_document["incomplete_pages"], [])
+        result = detail["versions"][0]["result"]
+        citations = {citation["id"]: citation for citation in result["citations"]}
+        self.assertEqual(citations["p1"]["locator"]["number"], 1)
+        self.assertEqual(citations["p3"]["locator"]["number"], 3)
+        self.assertTrue(citations["p1"]["verified"])
+        self.assertTrue(citations["p3"]["verified"])
+        self.assertEqual(result["metrics"][0]["value"], 3.0)
+
     def test_object_stream_pdf_is_read_with_pypdf(self):
         if not _pypdf_available():
             self.skipTest("pypdf 6.21.4 is not installed in this interpreter")
@@ -723,6 +769,39 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertFalse(subject_metrics[2]["verified"])
         self.assertIsNone(subject_metrics[3]["value"])
         self.assertFalse(subject_metrics[3]["verified"])
+        # 限定主体（QFII）的引文不能支持「所有股东」的泛化结论。
+        scope_payload = {
+            "analysis": [
+                {"text": "QFII股东税后每股现金红利为0.711元",
+                 "citation_ids": ["qfii"]},
+                {"text": "所有股东税后每股现金红利为0.711元",
+                 "citation_ids": ["qfii"]},
+            ],
+            "counterevidence": [
+                {"text": "所有股东税后每股现金红利为0.711元",
+                 "citation_ids": ["qfii"]},
+            ],
+            "citations": [{"id": "qfii", "quote": qfii_quote}],
+            "metrics": [
+                {"name": "QFII股东税后每股现金红利", "value": 0.711,
+                 "unit": "元", "citation_id": "qfii"},
+                {"name": "所有股东税后每股现金红利", "value": 0.711,
+                 "unit": "元", "citation_id": "qfii"},
+            ],
+        }
+        scope_case = open_case(
+            self.store, config=self.config(FakeClient([scope_payload])),
+            symbol="600900", question="股东范围",
+            filename="600900-2026-027-scope.PDF", document=data)
+        scope_result = scope_case["versions"][0]["result"]
+        self.assertTrue(scope_result["analysis"][0].endswith(
+            "（出处：600900-2026-027-scope.PDF 第3页）"))
+        self.assertTrue(scope_result["analysis"][1].endswith("【待核实】"))
+        self.assertTrue(scope_result["counterevidence"][0].endswith("【待核实】"))
+        self.assertEqual(scope_result["metrics"][0]["value"], 0.711)
+        self.assertTrue(scope_result["metrics"][0]["verified"])
+        self.assertIsNone(scope_result["metrics"][1]["value"])
+        self.assertFalse(scope_result["metrics"][1]["verified"])
 
     def test_quota_rejects_second_call_and_client_is_called_once(self):
         client = FakeClient([html_payload()])
