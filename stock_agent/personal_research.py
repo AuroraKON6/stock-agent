@@ -947,13 +947,15 @@ def _qualifier_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]
     return True, ""
 
 
-def _claim_supported(text: str, evidence_texts: List[str]) -> Tuple[bool, str]:
+def _claim_supported(text: str,
+                     evidence: List[Dict[str, str]]) -> Tuple[bool, str]:
+    evidence_texts = [item["text"] for item in evidence]
     for check in (_keyword_support, _numbers_support, _units_support,
-                  _qualifier_support, _facts_support):
+                  _qualifier_support):
         ok, reason = check(text, evidence_texts)
         if not ok:
             return False, reason
-    return True, ""
+    return _facts_support(text, evidence)
 
 
 def _metric_anchor(source_text: str, name: str) -> Optional[int]:
@@ -1049,6 +1051,15 @@ def _sets_subject_scope(clause: str) -> bool:
                 or "适用于" in stripped)
 
 
+def _trailing_subject_of(prefix: str) -> str:
+    """引文之前最近的适用范围句决定该位置所属的小节主体。"""
+    subject = ""
+    for clause in re.split(r"[，。；\n！？、]", prefix):
+        if _sets_subject_scope(clause):
+            subject = _subject_of(clause)
+    return subject
+
+
 def _clause_fact(clause: str) -> Optional[Dict[str, Any]]:
     """从一个短句抽出一条可核对事实：主体 + 期间 + 口径 + 数额 + 单位。"""
     clause = clause.strip()
@@ -1093,10 +1104,15 @@ def _clause_fact(clause: str) -> Optional[Dict[str, Any]]:
             "value": chosen["value"], "unit": chosen["unit"], "text": clause}
 
 
-def _text_facts(text: str, *, carry_subject: bool = False) -> List[Dict[str, Any]]:
-    """抽事实；长段落里主体在节标题、金额在后续句时按顺序继承主体。"""
+def _text_facts(text: str, *, carry_subject: bool = False,
+                default_subject: str = "") -> List[Dict[str, Any]]:
+    """抽事实；长段落里主体在节标题、金额在后续句时按顺序继承主体。
+
+    ``default_subject`` 是引文在原文中的位置已确定的小节主体（例如只截取
+    QFII 小节里的金额句时，引文本身不再带「QFII」字样）。
+    """
     facts: List[Dict[str, Any]] = []
-    current_subject = ""
+    current_subject = default_subject
     for clause in re.split(r"[，。；\n！？、]", text):
         if _sets_subject_scope(clause):
             current_subject = _subject_of(clause)
@@ -1142,14 +1158,18 @@ def _claim_fact_matches(claim: Dict[str, Any], fact: Dict[str, Any]) -> bool:
     return True
 
 
-def _facts_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]:
-    """结论的每个数额都要在同期间/同口径的原文事实上有对应。"""
+def _facts_support(text: str,
+                   evidence: List[Dict[str, str]]) -> Tuple[bool, str]:
+    """结论的每个数额都要在同期间/同口径/同主体的原文事实上有对应。"""
     claims = _text_facts(text)
     if not claims:
         return True, ""
     evidence_facts: List[Dict[str, Any]] = []
-    for evidence in evidence_texts:
-        evidence_facts.extend(_text_facts(evidence, carry_subject=True))
+    for item in evidence:
+        evidence_facts.extend(_text_facts(
+            item["text"], carry_subject=True,
+            default_subject=str(item.get("subject") or "")))
+
     if not evidence_facts:
         return True, ""
     for claim in claims:
@@ -1218,11 +1238,15 @@ def _verify_citations(raw_citations: List[Dict[str, Any]],
                 "note": "引用所在页文本层含未映射字符，无法确认引文完整，不予认证",
             })
             continue
+        # 引文自身的「（N）对于…」会在 _text_facts 内生效；这里只记录
+        # 引文起点之前已经确定的小节主体，供短引文兜底。
+        applicability = _trailing_subject_of(segment["text"][:located["start"]])
         verified.append({
             "id": citation["id"], "quote": quote, "document": filename,
             "verified": True, "status": "已核对",
             "locator": locator,
             "source_text": located["source_text"],
+            "applicability_subject": applicability,
             "char_start": located["start"], "char_end": located["end"],
         })
     return verified
@@ -1237,8 +1261,10 @@ def _attach_citations(items: List[Dict[str, Any]],
                 and citations_by_id[citation_id]["verified"]]
         note = ""
         if good:
-            supported, note = _claim_supported(
-                item["text"], [citation["source_text"] for citation in good])
+            supported, note = _claim_supported(item["text"], [
+                {"text": citation["source_text"],
+                 "subject": citation.get("applicability_subject") or ""}
+                for citation in good])
         else:
             supported = False
             note = "没有可回查的原文引用"
@@ -1270,15 +1296,20 @@ def _verified_metric_source(metric: Dict[str, Any], parsed: Dict[str, Any],
         located = _locate_quote(metric["quote"], parsed)
         if located is not None and not located["segment"].get("text_incomplete"):
             segment = located["segment"]
+            applicability = _trailing_subject_of(
+                segment["text"][:located["start"]])
             return {"source_text": located["source_text"],
                     "locator": {"kind": segment["kind"], "number": segment["number"],
-                                "label": _segment_label(segment)}}
+                                "label": _segment_label(segment)},
+                    "applicability_subject": applicability}
         return None
     for citation_id in metric.get("citation_ids") or []:
         citation = citations_by_id.get(citation_id)
         if citation and citation["verified"]:
             return {"source_text": citation["source_text"],
-                    "locator": citation["locator"]}
+                    "locator": citation["locator"],
+                    "applicability_subject": citation.get(
+                        "applicability_subject") or ""}
     return None
 
 
@@ -1293,7 +1324,8 @@ def _stated_metric(metric: Dict[str, Any], parsed: Dict[str, Any],
         return {**base, "value": None, "verified": False, "status": "待核实",
                 "note": "没有可在原文中核对的引用，数值保持 null"}
     source_text = source["source_text"]
-    facts = _text_facts(source_text, carry_subject=True)
+    facts = _text_facts(source_text, carry_subject=True,
+                        default_subject=source.get("applicability_subject") or "")
     if facts:
         candidates = _metric_fact_candidates(metric, facts)
         if not candidates:

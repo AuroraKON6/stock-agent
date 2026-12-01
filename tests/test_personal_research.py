@@ -805,6 +805,44 @@ class PersonalResearchCaseTests(unittest.TestCase):
         for metric in scope_result["metrics"][1:]:
             self.assertIsNone(metric["value"], metric)
             self.assertFalse(metric["verified"], metric)
+        # 只截取 QFII 小节的金额短句时，适用范围必须由引文在原文中的位置保留。
+        short = "税后每股实际派发现金红利为0.711元"
+        self.assertEqual(page3.count(short), 1)
+        short_contexts = ["QFII股东", "股东", "所有投资者"]
+        short_payload = {
+            "analysis": [
+                {"text": "{0}税后每股现金红利为0.711元".format(context),
+                 "citation_ids": ["short"]}
+                for context in short_contexts
+            ],
+            "counterevidence": [
+                {"text": "{0}税后每股现金红利为0.711元".format(context),
+                 "citation_ids": ["short"]}
+                for context in short_contexts[1:]
+            ],
+            "citations": [{"id": "short", "quote": short}],
+            "metrics": [
+                {"name": "{0}税后每股现金红利".format(context),
+                 "value": 0.711, "unit": "元", "citation_id": "short"}
+                for context in short_contexts
+            ],
+        }
+        short_case = open_case(
+            self.store, config=self.config(FakeClient([short_payload])),
+            symbol="600900", question="短引文的适用股东",
+            filename="600900-2026-027-short.PDF", document=data)
+        short_result = short_case["versions"][0]["result"]
+        self.assertTrue(short_result["analysis"][0].endswith(
+            "（出处：600900-2026-027-short.PDF 第3页）"))
+        for item in short_result["analysis"][1:]:
+            self.assertTrue(item.endswith("【待核实】"), item)
+        for item in short_result["counterevidence"]:
+            self.assertTrue(item.endswith("【待核实】"), item)
+        self.assertEqual(short_result["metrics"][0]["value"], 0.711)
+        self.assertTrue(short_result["metrics"][0]["verified"])
+        for metric in short_result["metrics"][1:]:
+            self.assertIsNone(metric["value"], metric)
+            self.assertFalse(metric["verified"], metric)
 
     def test_quota_rejects_second_call_and_client_is_called_once(self):
         client = FakeClient([html_payload()])
