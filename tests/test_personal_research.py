@@ -1,0 +1,551 @@
+"""阶段 1 个人研究直通入口：四接口、版本、配额、超时与原文引用的离线验收。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from stock_agent.personal_research import (
+    PersonalResearchError,
+    follow_up,
+    get_case,
+    list_cases,
+    open_case,
+)
+from stock_agent.task_runtime import TaskStore
+
+SECRET = "sk-personal-test-secret-do-not-leak"
+
+HTML_FIXTURE = """<!doctype html>
+<html><head><title>示例科技业绩预告</title><style>.x{color:red}</style></head>
+<body>
+<h1>示例科技 2025 年第三季度业绩预告</h1>
+<p>公司预计 2025 年前三季度实现营业收入 120.5 亿元，同比增长 18.2%。</p>
+<p>归属于上市公司股东的净利润预计为 15.3 亿元，同比增长 12.4%。</p>
+<div>风险提示：上述数据为初步测算，未经审计。</div>
+<script>var secret = "不要引用这段脚本";</script>
+</body></html>"""
+
+HTML_WITH_PRIOR_YEAR = """<!doctype html>
+<html><body>
+<p>2025 年前三季度营业收入为 120.5 亿元。</p>
+<p>2024 年前三季度营业收入为 100 亿元。</p>
+</body></html>"""
+
+
+def build_pdf(pages):
+    """构造仅使用简单字体/经典对象布局的文本层 PDF（pdf-text-v1 子集）。"""
+    objects = [b"<< /Type /Pages /Kids [" + b" ".join(
+        "{0} 0 R".format(index + 2).encode() for index in range(len(pages)))
+        + "] /Count {0} >>".format(len(pages)).encode()]
+    for index in range(len(pages)):
+        contents_id = len(pages) + 2 + index
+        objects.append(
+            "<< /Type /Page /Parent 1 0 R /Contents {0} 0 R "
+            "/MediaBox [0 0 612 792] >>".format(contents_id).encode())
+    for lines in pages:
+        stream = ("BT /F1 12 Tf 72 720 Td " + " ".join(
+            "({0}) Tj 0 -16 Td".format(line) for line in lines) + " ET").encode("latin-1")
+        objects.append(b"<< /Length " + str(len(stream)).encode()
+                       + b" >>\nstream\n" + stream + b"\nendstream")
+    out = bytearray(b"%PDF-1.4\n")
+    for number, body in enumerate(objects, start=1):
+        out += "{0} 0 obj\n".format(number).encode() + body + b"\nendobj\n"
+    out += b"trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    return bytes(out)
+
+
+def html_payload(analysis=("收入保持增长", "净利润保持增长"),
+                 counterevidence=("数据未经审计",),
+                 quotes=None, metrics=None):
+    quotes = quotes or {
+        "c1": "公司预计 2025 年前三季度实现营业收入 120.5 亿元，同比增长 18.2%。",
+        "c2": "归属于上市公司股东的净利润预计为 15.3 亿元",
+        "c3": "风险提示：上述数据为初步测算，未经审计。",
+    }
+    metrics = metrics if metrics is not None else [
+        {"name": "营业收入", "value": 120.5, "unit": "亿元",
+         "period": "2025前三季度", "citation_id": "c1"},
+        {"name": "净利润", "value": 15.3, "unit": "亿元",
+         "period": "2025前三季度", "citation_id": "c2"},
+    ]
+    return {
+        "analysis": [{"text": text, "citation_ids": [["c1", "c2"][index % 2]]}
+                     for index, text in enumerate(analysis)],
+        "counterevidence": [{"text": text, "citation_ids": ["c3"]}
+                            for text in counterevidence],
+        "citations": [{"id": key, "quote": value} for key, value in quotes.items()],
+        "metrics": metrics,
+    }
+
+
+class FakeClient:
+    """隔离的模型替身：记录请求次数并返回固定 JSON。"""
+
+    def __init__(self, payloads):
+        self.payloads = list(payloads)
+        self.requests = []
+
+    def __call__(self, request):
+        self.requests.append(request)
+        if len(self.payloads) == 1:
+            payload = self.payloads[0]
+        else:
+            payload = self.payloads.pop(0)
+        if isinstance(payload, Exception):
+            raise payload
+        if callable(payload):
+            return payload(request)
+        return json.dumps(payload, ensure_ascii=False)
+
+
+class PersonalResearchCaseTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.store = TaskStore(self.root / "tasks.sqlite3")
+        self.addCleanup(self.store.close)
+        env_patch = patch.dict(os.environ, {"LLM_API_KEY": SECRET}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+    def config(self, client, *, limit=10, timeout=10, **extra):
+        base = {"llm_agent": {"enabled": True},
+                "personal_research": {"model_client": client,
+                                      "daily_model_call_limit": limit,
+                                      "model_timeout_seconds": timeout}}
+        base["personal_research"].update(extra)
+        return base
+
+    def make_old_queued_task(self):
+        task, _ = self.store.create_task(
+            title="旧机构排队任务",
+            input_payload={"data_classification": "public",
+                           "research_question": "旧问题", "symbols": ["600519"]},
+            execution_mode="live")
+        self.assertEqual(task["status"], "queued")
+        return task
+
+    # ------------------------------------------------------------------ #
+    def test_open_follow_up_versions_and_reopen(self):
+        client = FakeClient([html_payload(), html_payload(
+            analysis=("毛利率需要进一步核对",), counterevidence=("预告未经审计",))])
+        config = self.config(client)
+        detail = open_case(self.store, config=config, symbol="600000",
+                           question="点评这份业绩预告",
+                           filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        case_id = detail["case_id"]
+        self.assertEqual(len(detail["versions"]), 1)
+        self.assertEqual(detail["versions"][0]["task_id"], case_id,
+                         "首问 task_id 必须是稳定 case_id")
+        first = detail["versions"][0]
+        self.assertEqual(first["status"], "succeeded")
+        result = first["result"]
+        self.assertEqual(result["case_id"], case_id)
+        self.assertTrue(result["analysis"])
+        self.assertTrue(all("（出处：announcement.html 第" in text
+                            for text in result["analysis"]))
+        self.assertEqual(result["analysis"][0],
+                         "收入保持增长（出处：announcement.html 第2段）")
+        self.assertEqual(result["analysis"][1],
+                         "净利润保持增长（出处：announcement.html 第3段）")
+        citation = result["citations"][0]
+        self.assertTrue(citation["verified"])
+        self.assertEqual(citation["locator"]["kind"], "html_paragraph")
+        self.assertIn("source_text", citation)
+        metrics = {metric["name"]: metric for metric in result["metrics"]}
+        self.assertEqual(metrics["营业收入"]["value"], 120.5)
+        self.assertEqual(metrics["营业收入"]["locator"]["number"], 2)
+        self.assertTrue(metrics["营业收入"]["verified"])
+        # script 内容不在可见正文里，不能成为可核对引用
+        self.assertNotIn("不要引用这段脚本", json.dumps(result, ensure_ascii=False))
+
+        first_result_before = json.loads(json.dumps(first["result"]))
+        follow = follow_up(self.store, config=config, case_id=case_id,
+                           question="毛利率和现金流有什么值得注意的？",
+                           parent_task_id=case_id)
+        self.assertEqual(len(follow["versions"]), 2)
+        self.assertEqual(follow["versions"][1]["parent_task_id"], case_id)
+        self.assertEqual(follow["versions"][0]["result"], first_result_before,
+                         "追加版本不得覆盖旧版本结果")
+        self.assertEqual(len(client.requests), 2)
+        # 追问提示里带上一版结论，且仍包含原文
+        self.assertIn("收入保持增长", client.requests[1]["user_content"])
+        self.assertIn("120.5", client.requests[1]["user_content"])
+        self.assertEqual(client.requests[1]["timeout_seconds"], 10)
+
+        self.store.close()
+        reopened = TaskStore(self.root / "tasks.sqlite3")
+        self.addCleanup(reopened.close)
+        again = get_case(reopened, case_id=case_id)
+        self.assertEqual([version["task_id"] for version in again["versions"]],
+                         [version["task_id"] for version in follow["versions"]])
+        self.assertTrue(again["versions"][0]["result"]["analysis"])
+        self.assertTrue(again["versions"][1]["result"]["analysis"])
+        document = again["document"]
+        original_path = Path(document["path"])
+        self.assertTrue(original_path.is_file(), "重开数据库后原件必须可找回")
+        self.assertEqual(hashlib.sha256(original_path.read_bytes()).hexdigest(),
+                         document["sha256"])
+        cases = list_cases(reopened)
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["case_id"], case_id)
+        self.assertEqual(cases[0]["version_count"], 2)
+        self.assertEqual(cases[0]["document"]["filename"], "announcement.html")
+
+    def test_personal_entry_does_not_steal_old_queued_task(self):
+        old = self.make_old_queued_task()
+        client = FakeClient([html_payload(), html_payload()])
+        config = self.config(client)
+        detail = open_case(self.store, config=config, symbol="600000",
+                           question="首问", filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        follow_up(self.store, config=config, case_id=detail["case_id"],
+                  question="追问")
+        old_after = self.store.get_task(old["task_id"])
+        self.assertEqual(old_after["status"], "queued",
+                         "个人首问/追问不得领取全库最早的排队任务")
+        self.assertEqual(old_after["attempt_count"], 0)
+        self.assertEqual(old_after["worker_id"], "")
+        self.assertEqual(old_after["fencing_token"], 0)
+        # 旧任务不在个人案件列表里
+        self.assertEqual([case["case_id"] for case in list_cases(self.store)],
+                         [detail["case_id"]])
+
+    def test_pdf_citations_use_physical_pages(self):
+        pdf = build_pdf([
+            ["2025 Q3 results: revenue 120.5 CNY100M",
+             "net profit 15.3 CNY100M"],
+            ["Page two: risk notice - figures unaudited"],
+        ])
+        payload = {
+            "analysis": [{"text": "收入增长", "citation_ids": ["p1"]},
+                         {"text": "风险提示未审计", "citation_ids": ["p2"]}],
+            "counterevidence": [{"text": "数据未经审计", "citation_ids": ["p2"]}],
+            "citations": [
+                {"id": "p1", "quote": "revenue 120.5 CNY100M"},
+                {"id": "p2", "quote": "Page two: risk notice - figures unaudited"},
+            ],
+            "metrics": [{"name": "revenue", "value": 120.5, "unit": "CNY100M",
+                         "period": "2025Q3", "citation_id": "p1"}],
+        }
+        client = FakeClient([payload])
+        detail = open_case(self.store, config=self.config(client), symbol="600000",
+                           question="点评 PDF 业绩公告", filename="results.pdf",
+                           document=pdf)
+        result = detail["versions"][0]["result"]
+        citations = {citation["id"]: citation for citation in result["citations"]}
+        self.assertTrue(citations["p1"]["verified"])
+        self.assertEqual(citations["p1"]["locator"]["kind"], "pdf_page")
+        self.assertEqual(citations["p1"]["locator"]["number"], 1)
+        self.assertEqual(citations["p2"]["locator"]["number"], 2)
+        self.assertEqual(citations["p2"]["locator"]["label"], "第2页")
+        self.assertIn("（出处：results.pdf 第2页）", result["analysis"][1])
+        self.assertEqual(result["metrics"][0]["value"], 120.5)
+        self.assertEqual(result["metrics"][0]["locator"]["kind"], "pdf_page")
+
+    def test_quota_rejects_second_call_and_client_is_called_once(self):
+        client = FakeClient([html_payload()])
+        config = self.config(client, limit=1)
+        detail = open_case(self.store, config=config, symbol="600000",
+                           question="首问", filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        self.assertEqual(detail["versions"][0]["status"], "succeeded")
+        follow = follow_up(self.store, config=config, case_id=detail["case_id"],
+                           question="第二步追问")
+        failed = follow["versions"][-1]
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("额度已用完", failed["error"])
+        self.assertEqual(len(client.requests), 1, "超额后不得再调用客户端")
+        self.assertEqual(failed["model_call"]["called"], False)
+        attempts = [event for event in self.store.events(limit=1000)
+                    if event["event_type"] == "research_attempt_started"]
+        self.assertEqual(len(attempts), 1)
+        # 换一个案件也共享同一每日计数
+        second = open_case(self.store, config=config, symbol="000001",
+                           question="另一个案件", filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        self.assertEqual(second["versions"][0]["status"], "failed")
+        self.assertEqual(len(client.requests), 1)
+
+    def test_zero_daily_limit_is_rejected(self):
+        client = FakeClient([html_payload()])
+        with self.assertRaises(PersonalResearchError) as caught:
+            open_case(self.store, config=self.config(client, limit=0),
+                      symbol="600000", question="首问",
+                      filename="announcement.html",
+                      document=HTML_FIXTURE.encode("utf-8"))
+        self.assertIn("daily_model_call_limit", str(caught.exception))
+        self.assertEqual(self.store.list_tasks(), [])
+
+    def test_timeout_is_readable_and_secret_free(self):
+        client = FakeClient([TimeoutError("timed out")])
+        detail = open_case(self.store, config=self.config(client, timeout=5),
+                           symbol="600000", question="首问",
+                           filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        version = detail["versions"][0]
+        self.assertEqual(version["status"], "failed")
+        self.assertIn("超时", version["error"])
+        self.assertEqual(version["model_call"]["called"], True)
+        blob = json.dumps(detail, ensure_ascii=False)
+        self.assertNotIn(SECRET, blob)
+        self.assertNotIn("Bearer", blob)
+
+    def test_unverified_quote_and_missing_metric_are_marked(self):
+        payload = html_payload(
+            analysis=("这是一条没有出处的结论",),
+            counterevidence=("模型编造的反证",),
+            quotes={"c1": "这句话在原文中根本不存在，完全由模型虚构。",
+                    "c2": "另一个不存在的引用。",
+                    "c3": "第三个不存在的引用。"},
+            metrics=[{"name": "营业收入", "value": 999.9, "unit": "亿元",
+                      "period": "2025", "citation_id": "c1"}])
+        client = FakeClient([payload])
+        detail = open_case(self.store, config=self.config(client), symbol="600000",
+                           question="首问", filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        result = detail["versions"][0]["result"]
+        self.assertEqual(detail["versions"][0]["status"], "succeeded")
+        self.assertTrue(result["analysis"][0].endswith("【待核实】"))
+        self.assertTrue(all(not citation["verified"]
+                            for citation in result["citations"]))
+        self.assertEqual(result["metrics"][0]["value"], None,
+                         "无法核实的数值必须保持 null")
+        self.assertEqual(result["metrics"][0]["status"], "待核实")
+        self.assertGreater(result["pending_verification_count"], 0)
+
+    def test_metric_number_is_parsed_from_verified_source_not_claim(self):
+        payload = html_payload(
+            quotes={"c1": "营业收入 120.5 亿元，",
+                    "c2": "归属于上市公司股东的净利润预计为 15.3 亿元",
+                    "c3": "风险提示：上述数据为初步测算，未经审计。"},
+            metrics=[
+                {"name": "营业收入", "value": 999.9, "unit": "亿元",
+                 "period": "2025前三季度", "citation_id": "c1"}])
+        client = FakeClient([payload])
+        detail = open_case(self.store, config=self.config(client), symbol="600000",
+                           question="首问", filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        metric = detail["versions"][0]["result"]["metrics"][0]
+        self.assertEqual(metric["value"], 120.5)
+        self.assertTrue(metric["verified"])
+        self.assertIn("原文解析值", metric["note"])
+
+    def test_derived_metric_is_recomputed_by_python(self):
+        payload = html_payload(
+            analysis=("收入同比增长约 20.5%",),
+            counterevidence=("仅比较两个期间",),
+            quotes={"c1": "2025 年前三季度营业收入为 120.5 亿元。",
+                    "c2": "2024 年前三季度营业收入为 100 亿元。",
+                    "c3": "2025 年前三季度营业收入为 120.5 亿元。"},
+            metrics=[
+                {"name": "营业收入_2025", "value": 120.5, "unit": "亿元",
+                 "period": "2025前三季度", "citation_id": "c1"},
+                {"name": "营业收入_2024", "value": 100, "unit": "亿元",
+                 "period": "2024前三季度", "citation_id": "c2"},
+                {"name": "营业收入同比", "value": 0.3, "unit": "growth_factor",
+                 "period": "2025前三季度",
+                 "computation": {"operation": "yoy_growth",
+                                 "inputs": ["营业收入_2025", "营业收入_2024"]}},
+            ])
+        client = FakeClient([payload])
+        detail = open_case(self.store, config=self.config(client), symbol="600000",
+                           question="收入同比是多少", filename="announcement.html",
+                           document=HTML_WITH_PRIOR_YEAR.encode("utf-8"))
+        result = detail["versions"][0]["result"]
+        derived = [metric for metric in result["metrics"]
+                   if metric["name"] == "营业收入同比"][0]
+        self.assertEqual(derived["status"], "已计算")
+        self.assertAlmostEqual(derived["value"], 0.205, places=6)
+        self.assertEqual(derived["receipt"]["computed_with"], "decimal")
+        self.assertFalse(derived["model_claim_verified"],
+                         "模型声明 0.3 与 Python 计算的 0.205 不一致必须记录")
+        self.assertIn("不一致", derived["note"])
+
+    def test_ratio_claim_is_verified_through_facts_service(self):
+        payload = html_payload(
+            analysis=("净利率约 12.7%",),
+            metrics=[
+                {"name": "营业收入", "value": 120.5, "unit": "亿元",
+                 "period": "2025前三季度", "citation_id": "c1"},
+                {"name": "净利润", "value": 15.3, "unit": "亿元",
+                 "period": "2025前三季度", "citation_id": "c2"},
+                {"name": "净利率", "value": 0.126971, "unit": "ratio",
+                 "period": "2025前三季度",
+                 "computation": {"operation": "ratio",
+                                 "inputs": ["净利润", "营业收入"]}},
+            ])
+        client = FakeClient([payload])
+        detail = open_case(self.store, config=self.config(client), symbol="600000",
+                           question="净利率", filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        derived = [metric for metric in detail["versions"][0]["result"]["metrics"]
+                   if metric["name"] == "净利率"][0]
+        self.assertEqual(derived["status"], "已计算")
+        self.assertTrue(derived["model_claim_verified"],
+                        "facts_service 应确认模型声明与 Decimal 回执一致")
+        self.assertEqual(derived["receipt"]["result"]["decimal_text"], "0.126971")
+        self.assertFalse(derived["receipt"]["allow_mixed_periods"])
+
+    def test_invalid_model_json_marks_version_failed(self):
+        client = FakeClient(["这不是 JSON"])
+        detail = open_case(self.store, config=self.config(client), symbol="600000",
+                           question="首问", filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        version = detail["versions"][0]
+        self.assertEqual(version["status"], "failed")
+        self.assertIn("模型输出", version["error"])
+        self.assertIsNone(version["result"])
+
+    def test_unconfigured_model_does_not_call_or_consume_budget(self):
+        config = {"llm_agent": {"enabled": False},
+                  "personal_research": {"daily_model_call_limit": 5,
+                                        "model_timeout_seconds": 5}}
+        detail = open_case(self.store, config=config, symbol="600000",
+                           question="首问", filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        version = detail["versions"][0]
+        self.assertEqual(version["status"], "failed")
+        self.assertIn("未配置模型", version["error"])
+        attempts = [event for event in self.store.events(limit=1000)
+                    if event["event_type"] == "research_attempt_started"]
+        self.assertEqual(attempts, [])
+
+    def test_follow_up_validates_case_and_parent(self):
+        client = FakeClient([html_payload()])
+        config = self.config(client)
+        with self.assertRaises(PersonalResearchError):
+            follow_up(self.store, config=config, case_id="task_missing",
+                      question="追问")
+        detail = open_case(self.store, config=config, symbol="600000",
+                           question="首问", filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        with self.assertRaises(PersonalResearchError) as caught:
+            follow_up(self.store, config=config, case_id=detail["case_id"],
+                      question="追问", parent_task_id="task_not_in_case")
+        self.assertIn("parent_task_id", str(caught.exception))
+
+    def test_default_finite_limits_are_documented_values(self):
+        from stock_agent.personal_research import (
+            DEFAULT_DAILY_MODEL_CALL_LIMIT, DEFAULT_MODEL_TIMEOUT_SECONDS)
+        self.assertEqual(DEFAULT_DAILY_MODEL_CALL_LIMIT, 20)
+        self.assertEqual(DEFAULT_MODEL_TIMEOUT_SECONDS, 90)
+
+
+class _CaptureHandler(BaseHTTPRequestHandler):
+    records = []
+    response_payload = {}
+    delay_seconds = 0.0
+
+    def do_POST(self):  # noqa: N802 - http.server 约定
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length)
+        _CaptureHandler.records.append({
+            "path": self.path,
+            "headers": {key.lower(): value for key, value in self.headers.items()},
+            "body": body,
+        })
+        if _CaptureHandler.delay_seconds:
+            time.sleep(_CaptureHandler.delay_seconds)
+        content = json.dumps(_CaptureHandler.response_payload, ensure_ascii=False)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(content.encode("utf-8"))))
+            self.end_headers()
+            self.wfile.write(content.encode("utf-8"))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, format, *args):  # noqa: A003 - 静默测试服务
+        pass
+
+
+class RealClientBoundaryTests(unittest.TestCase):
+    """隔离的本地 HTTP 端点验证真实 OpenAI-compatible 客户端请求边界。"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.store = TaskStore(self.root / "tasks.sqlite3")
+        self.addCleanup(self.store.close)
+        env_patch = patch.dict(os.environ, {"LLM_API_KEY": SECRET}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        _CaptureHandler.records = []
+        _CaptureHandler.response_payload = {
+            "id": "local-request-1",
+            "model": "local-test-model",
+            "choices": [{
+                "message": {"content": json.dumps(html_payload(), ensure_ascii=False)},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+        }
+        _CaptureHandler.delay_seconds = 0.0
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.stop_server)
+        self.base_url = "http://127.0.0.1:{0}".format(self.server.server_address[1])
+
+    def stop_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def config(self, *, timeout=5):
+        return {"llm_agent": {"enabled": True, "base_url": self.base_url,
+                              "model": "local-test-model"},
+                "personal_research": {"daily_model_call_limit": 3,
+                                      "model_timeout_seconds": timeout}}
+
+    def test_real_client_request_shape_and_no_secret_in_detail(self):
+        detail = open_case(self.store, config=self.config(), symbol="600000",
+                           question="首问", filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        self.assertEqual(detail["versions"][0]["status"], "succeeded")
+        self.assertEqual(len(_CaptureHandler.records), 1)
+        record = _CaptureHandler.records[0]
+        self.assertEqual(record["path"], "/chat/completions")
+        self.assertEqual(record["headers"]["authorization"], "Bearer " + SECRET)
+        request_body = json.loads(record["body"].decode("utf-8"))
+        self.assertEqual(request_body["model"], "local-test-model")
+        self.assertEqual(request_body["response_format"], {"type": "json_object"})
+        self.assertEqual(request_body["messages"][0]["role"], "system")
+        self.assertEqual(request_body["messages"][1]["role"], "user")
+        self.assertIn("120.5", request_body["messages"][1]["content"])
+        model_call = detail["versions"][0]["model_call"]
+        self.assertEqual(model_call["model"], "local-test-model")
+        self.assertEqual(model_call["usage"]["prompt_tokens"], 100)
+        blob = json.dumps(detail, ensure_ascii=False)
+        self.assertNotIn(SECRET, blob)
+        self.assertNotIn("Bearer", blob)
+
+    def test_real_client_timeout_is_readable_and_secret_free(self):
+        _CaptureHandler.delay_seconds = 2.5
+        detail = open_case(self.store, config=self.config(timeout=1),
+                           symbol="600000", question="首问",
+                           filename="announcement.html",
+                           document=HTML_FIXTURE.encode("utf-8"))
+        version = detail["versions"][0]
+        self.assertEqual(version["status"], "failed")
+        self.assertIn("超时", version["error"])
+        blob = json.dumps(detail, ensure_ascii=False)
+        self.assertNotIn(SECRET, blob)
+        self.assertNotIn("Bearer", blob)
+
+
+if __name__ == "__main__":
+    unittest.main()
