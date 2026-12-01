@@ -333,15 +333,19 @@ def _parse_document(document: bytes) -> Dict[str, Any]:
     if status != "ok":
         fmt = str(parsed.get("detected_format") or "")
         if fmt == "pdf" and status == "unsupported_pdf_feature":
-            fallback = extract_pdf_text_personal(document)
+            # 个人 CID/对象流文本层：优先用固定版 pypdf（KONM-205 镜像已装），
+            # 只有在它不可用/读不了时才退回内置 CID 解码层。
+            fallback = extract_pdf_text_pypdf(document)
             if str(fallback.get("status") or "") != "ok":
-                # 压缩对象流等个人 stdlib 子集外的文本层 PDF：交给固定版 pypdf。
-                fallback = extract_pdf_text_pypdf(document)
-            if str(fallback.get("status") or "") == "ok":
-                parsed = fallback
-                status = "ok"
-            else:
-                raise PersonalResearchError(_parse_failure_message(fallback))
+                personal = extract_pdf_text_personal(document)
+                if str(personal.get("status") or "") == "ok":
+                    fallback = personal
+                elif "pypdf" in str(fallback.get("reason") or ""):
+                    raise PersonalResearchError(_parse_failure_message(fallback))
+                else:
+                    raise PersonalResearchError(_parse_failure_message(personal))
+            parsed = fallback
+            status = "ok"
         else:
             raise PersonalResearchError(_parse_failure_message(parsed))
     fmt = str(parsed.get("detected_format") or "text")
@@ -848,6 +852,15 @@ _PERIOD_MARKERS = (
     ("上期", "prior"),
 )
 _AGGREGATE_MARKERS = ("总额", "合计", "共计", "总金额", "累计")
+# 适用主体：同一金额在不同股东类别段落里出现时不能互相背书。
+_SUBJECT_MARKERS = (
+    ("QFII", "qfii"), ("合格境外机构投资者", "qfii"),
+    ("沪股通", "stock_connect"), ("香港联交所", "stock_connect"),
+    ("境内个人", "domestic_individual"), ("自然人股东", "domestic_individual"),
+    ("证券投资基金", "domestic_individual"), ("个人投资者", "domestic_individual"),
+    ("全球存托凭证", "gdr"), ("GDR", "gdr"),
+    ("其他投资者", "other"),
+)
 
 
 def _keyword_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]:
@@ -1002,13 +1015,22 @@ def _unit_after(text: str, end: int) -> str:
     return ""
 
 
+def _subject_of(text: str) -> str:
+    """把股东类别归一到 qfii / stock_connect / domestic_individual / gdr…"""
+    for marker, subject in _SUBJECT_MARKERS:
+        if marker in text:
+            return subject
+    return ""
+
+
 def _clause_fact(clause: str) -> Optional[Dict[str, Any]]:
-    """从一个短句抽出一条可核对事实：期间 + 口径 + 数额 + 单位。"""
+    """从一个短句抽出一条可核对事实：主体 + 期间 + 口径 + 数额 + 单位。"""
     clause = clause.strip()
     if not clause:
         return None
     period = _period_of(clause)
     caliber = _caliber_of(clause)
+    subject = _subject_of(clause)
     numbers: List[Dict[str, Any]] = []
     for match in _NUMBER_RE.finditer(clause):
         try:
@@ -1041,16 +1063,24 @@ def _clause_fact(clause: str) -> Optional[Dict[str, Any]]:
             return None
     with_unit = [number for number in candidates if number["unit"]]
     chosen = with_unit[0] if with_unit else candidates[0]
-    return {"period": period, "caliber": caliber, "value": chosen["value"],
-            "unit": chosen["unit"], "text": clause}
+    return {"subject": subject, "period": period, "caliber": caliber,
+            "value": chosen["value"], "unit": chosen["unit"], "text": clause}
 
 
-def _text_facts(text: str) -> List[Dict[str, Any]]:
+def _text_facts(text: str, *, carry_subject: bool = False) -> List[Dict[str, Any]]:
+    """抽事实；长段落里主体在节标题、金额在后续句时按顺序继承主体。"""
     facts: List[Dict[str, Any]] = []
+    current_subject = ""
     for clause in re.split(r"[，。；\n！？、]", text):
+        subject = _subject_of(clause)
+        if subject:
+            current_subject = subject
         fact = _clause_fact(clause)
-        if fact is not None:
-            facts.append(fact)
+        if fact is None:
+            continue
+        if not fact["subject"] and carry_subject:
+            fact["subject"] = current_subject
+        facts.append(fact)
     return facts
 
 
@@ -1060,6 +1090,9 @@ def _units_compatible(left: str, right: str) -> bool:
 
 def _claim_fact_matches(claim: Dict[str, Any], fact: Dict[str, Any]) -> bool:
     if claim["value"] != fact["value"]:
+        return False
+    claim_subject = _subject_of(claim["text"])
+    if claim_subject and fact.get("subject") != claim_subject:
         return False
     if claim["caliber"] and fact["caliber"] != claim["caliber"]:
         return False
@@ -1085,7 +1118,7 @@ def _facts_support(text: str, evidence_texts: List[str]) -> Tuple[bool, str]:
         return True, ""
     evidence_facts: List[Dict[str, Any]] = []
     for evidence in evidence_texts:
-        evidence_facts.extend(_text_facts(evidence))
+        evidence_facts.extend(_text_facts(evidence, carry_subject=True))
     if not evidence_facts:
         return True, ""
     for claim in claims:
@@ -1100,10 +1133,13 @@ def _metric_fact_candidates(metric: Dict[str, Any],
     name = metric["name"]
     period = _period_of(name) or _period_of(str(metric.get("period") or ""))
     caliber = _caliber_of(name)
+    subject = _subject_of(name)
     groups = [group for group in _KEYWORD_GROUPS
               if any(member in name for member in group)]
     candidates: List[Dict[str, Any]] = []
     for fact in facts:
+        if subject and fact.get("subject") != subject:
+            continue
         if caliber and fact["caliber"] != caliber:
             continue
         if period:
@@ -1221,7 +1257,7 @@ def _stated_metric(metric: Dict[str, Any], parsed: Dict[str, Any],
         return {**base, "value": None, "verified": False, "status": "待核实",
                 "note": "没有可在原文中核对的引用，数值保持 null"}
     source_text = source["source_text"]
-    facts = _text_facts(source_text)
+    facts = _text_facts(source_text, carry_subject=True)
     if facts:
         candidates = _metric_fact_candidates(metric, facts)
         if not candidates:

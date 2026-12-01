@@ -607,12 +607,14 @@ class PersonalResearchCaseTests(unittest.TestCase):
             "e313badb273b2e50b3a3c24d71103829d36e84b386b1dba8a504a57cd6e9830f")
         parsed = _parse_document(data)
         self.assertEqual(parsed["format"], "pdf")
-        self.assertEqual(parsed["parser_version"], "personal-pdf-text-v1")
+        self.assertIn(parsed["parser_version"],
+                      ("personal-pdf-text-v1", "pypdf-6.21.4"),
+                      "装有 pypdf 时由它解析；无 pypdf 时退回内置 CID 层")
         self.assertEqual([segment["number"] for segment in parsed["segments"]],
                          [1, 2, 3, 4])
         page1 = parsed["segments"][0]["text"]
         page3 = parsed["segments"][2]["text"]
-        self.assertIn("A股每股现金红利0.79元（含税）", page1)
+        self.assertIn("每股现金红利0.79元（含税）", page1)
         self.assertIn("税后每股实际派发现金红利为0.711元", page3)
         payload = {
             "analysis": [{"text": "每股派现 0.79 元", "citation_ids": ["c1"]},
@@ -667,6 +669,60 @@ class PersonalResearchCaseTests(unittest.TestCase):
         self.assertEqual(positive_metrics["本次现金红利总额"]["value"],
                          19329891995.64)
         self.assertTrue(positive_metrics["本次现金红利总额"]["verified"])
+        # 适用主体：QFII 与沪股通各自的正例通过，跨主体引用与指标必须待核实。
+        page3 = parsed["segments"][2]["text"]
+        qfii_start = page3.index("（3）对于")
+        connect_start = page3.index("（4）对于")
+        gdr_start = page3.index("（5）对于")
+        qfii_quote = page3[qfii_start:connect_start]
+        qfii_quote = qfii_quote[:qfii_quote.index("0.711元") + len("0.711元")]
+        connect_quote = page3[connect_start:gdr_start]
+        connect_quote = connect_quote[:connect_quote.index("0.711元") + len("0.711元")]
+        subject_payload = {
+            "analysis": [
+                {"text": "QFII股东税后每股现金红利为0.711元",
+                 "citation_ids": ["qfii"]},
+                {"text": "沪股通投资者税后每股现金红利为0.711元",
+                 "citation_ids": ["connect"]},
+                {"text": "沪股通投资者税后每股现金红利为0.711元",
+                 "citation_ids": ["qfii"]},
+            ],
+            "counterevidence": [
+                {"text": "境内个人投资者税后每股现金红利为0.711元",
+                 "citation_ids": ["qfii"]},
+            ],
+            "citations": [{"id": "qfii", "quote": qfii_quote},
+                          {"id": "connect", "quote": connect_quote}],
+            "metrics": [
+                {"name": name, "value": 0.711, "unit": "元", "citation_id": key}
+                for name, key in (
+                    ("QFII股东税后每股现金红利", "qfii"),
+                    ("沪股通投资者税后每股现金红利", "connect"),
+                    ("沪股通投资者税后每股现金红利", "qfii"),
+                    ("境内个人投资者税后每股现金红利", "qfii"),
+                )
+            ],
+        }
+        subject_case = open_case(
+            self.store, config=self.config(FakeClient([subject_payload])),
+            symbol="600900", question="区分 QFII 与沪股通",
+            filename="600900-2026-027-subject.PDF", document=data)
+        subject_result = subject_case["versions"][0]["result"]
+        self.assertTrue(subject_result["analysis"][0].endswith("（出处："
+                        "600900-2026-027-subject.PDF 第3页）"))
+        self.assertTrue(subject_result["analysis"][1].endswith("（出处："
+                        "600900-2026-027-subject.PDF 第3页）"))
+        self.assertTrue(subject_result["analysis"][2].endswith("【待核实】"))
+        self.assertTrue(subject_result["counterevidence"][0].endswith("【待核实】"))
+        subject_metrics = subject_result["metrics"]
+        self.assertEqual(subject_metrics[0]["value"], 0.711)
+        self.assertTrue(subject_metrics[0]["verified"])
+        self.assertEqual(subject_metrics[1]["value"], 0.711)
+        self.assertTrue(subject_metrics[1]["verified"])
+        self.assertIsNone(subject_metrics[2]["value"])
+        self.assertFalse(subject_metrics[2]["verified"])
+        self.assertIsNone(subject_metrics[3]["value"])
+        self.assertFalse(subject_metrics[3]["verified"])
 
     def test_quota_rejects_second_call_and_client_is_called_once(self):
         client = FakeClient([html_payload()])

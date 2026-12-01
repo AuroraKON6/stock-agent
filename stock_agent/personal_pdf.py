@@ -729,6 +729,10 @@ def _sanitize_pypdf_text(text: str) -> str:
     cleaned = "".join(
         char if ord(char) >= 32 or char in "\t\n\r" else " "
         for char in text)
+    # pypdf 常在数字与中文单位之间留排版空格；金额展示改为紧邻，
+    # 不影响表格列之间的中文空格。
+    cleaned = re.sub(r"(?<=\d)\s+(?=[\u4e00-\u9fff%％])", "", cleaned)
+    cleaned = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=\d)", "", cleaned)
     return "\n".join(line.rstrip() for line in cleaned.splitlines()).strip()
 
 
