@@ -843,6 +843,40 @@ class PersonalResearchCaseTests(unittest.TestCase):
         for metric in short_result["metrics"][1:]:
             self.assertIsNone(metric["value"], metric)
             self.assertFalse(metric["verified"], metric)
+        # 第 2 页的自然人股东小节在页末续到第 3 页；第 3 页的 10% 税负
+        # 必须继承该小节主体，跨主体的泛化结论与指标不能认证。
+        page2 = parsed["segments"][1]["text"]
+        self.assertIn("（2）对于持有本公司股票的自然人股东和证券投资基金", page2)
+        self.assertIn("持股期限在1个月以上至1年（含1年）的", page2)
+        self.assertEqual(page3.count("实际税负为10%"), 1)
+        self.assertLess(page3.index("实际税负为10%"), page3.index("（3）对于"))
+        cross_payload = {
+            "analysis": [{"text": "所有投资者实际税负为10%",
+                          "citation_ids": ["scope"]}],
+            "counterevidence": [{"text": "实际税负为10%",
+                                 "citation_ids": ["scope"]}],
+            "citations": [{"id": "scope", "quote": "实际税负为10%"}],
+            "metrics": [
+                {"name": "所有投资者实际税负", "value": 10, "unit": "%",
+                 "citation_id": "scope"},
+                {"name": "实际税负", "value": 10, "unit": "%",
+                 "quote": "实际税负为10%"},
+            ],
+        }
+        cross_case = open_case(
+            self.store, config=self.config(FakeClient([cross_payload])),
+            symbol="600900", question="跨页税负",
+            filename="600900-2026-027-cross.PDF", document=data)
+        cross_result = cross_case["versions"][0]["result"]
+        cross_citation = cross_result["citations"][0]
+        self.assertEqual(cross_citation["locator"]["number"], 3)
+        self.assertEqual(cross_citation["applicability_subject"],
+                         "domestic_individual")
+        self.assertTrue(cross_result["analysis"][0].endswith("【待核实】"))
+        self.assertTrue(cross_result["counterevidence"][0].endswith("【待核实】"))
+        for metric in cross_result["metrics"]:
+            self.assertIsNone(metric["value"], metric)
+            self.assertFalse(metric["verified"], metric)
 
     def test_quota_rejects_second_call_and_client_is_called_once(self):
         client = FakeClient([html_payload()])

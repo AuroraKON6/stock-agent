@@ -354,6 +354,7 @@ def _parse_document(document: bytes) -> Dict[str, Any]:
     if fmt == "pdf":
         pages = parsed.get("pages") or []
         page_count = int(parsed.get("page_count") or len(pages))
+        leading_subjects = _leading_subjects(pages)
         segments: List[Dict[str, Any]] = []
         for page in pages:
             text = str(page.get("text") or "")
@@ -363,7 +364,8 @@ def _parse_document(document: bytes) -> Dict[str, Any]:
                 continue
             segments.append({"kind": "pdf_page", "number": number, "text": text,
                              "text_incomplete": bool(
-                                 page.get("text_incomplete"))})
+                                 page.get("text_incomplete")),
+                             "leading_subject": leading_subjects.get(number, "")})
         if not segments:
             raise PersonalResearchError("PDF 文本层没有可用文字")
         segment_kind = "pdf_page"
@@ -1060,6 +1062,31 @@ def _trailing_subject_of(prefix: str) -> str:
     return subject
 
 
+_PAGE_CONTINUATION_TERMINALS = ("。", "！", "？", "；", "!", "?", ";", ".")
+
+
+def _leading_subjects(pages: List[Dict[str, Any]]) -> Dict[int, str]:
+    """按物理页顺序传递跨页续段的主体。
+
+    只有上一页末尾没有句末标点（句子被分页截断）时，才把上一页最后确定的
+    小节主体带到下一页；扫描页/空页会中断连续性，不做猜测。
+    """
+    leading: Dict[int, str] = {}
+    carried = ""
+    previous = ""
+    for page in pages:
+        number = int(page.get("page") or 0)
+        page_text = str(page.get("text") or "")
+        previous_tail = previous.rstrip()
+        continuation = (bool(previous_tail)
+                        and not previous_tail.endswith(_PAGE_CONTINUATION_TERMINALS))
+        leading[number] = carried if continuation else ""
+        own = _trailing_subject_of(page_text)
+        carried = own or (carried if continuation else "")
+        previous = page_text
+    return leading
+
+
 def _clause_fact(clause: str) -> Optional[Dict[str, Any]]:
     """从一个短句抽出一条可核对事实：主体 + 期间 + 口径 + 数额 + 单位。"""
     clause = clause.strip()
@@ -1238,9 +1265,10 @@ def _verify_citations(raw_citations: List[Dict[str, Any]],
                 "note": "引用所在页文本层含未映射字符，无法确认引文完整，不予认证",
             })
             continue
-        # 引文自身的「（N）对于…」会在 _text_facts 内生效；这里只记录
-        # 引文起点之前已经确定的小节主体，供短引文兜底。
-        applicability = _trailing_subject_of(segment["text"][:located["start"]])
+        # 引文自身的「（N）对于…」会在 _text_facts 内生效；这里记录
+        # 引文起点之前（含跨页续段）已经确定的小节主体，供短引文兜底。
+        applicability = (_trailing_subject_of(segment["text"][:located["start"]])
+                         or segment.get("leading_subject") or "")
         verified.append({
             "id": citation["id"], "quote": quote, "document": filename,
             "verified": True, "status": "已核对",
@@ -1296,8 +1324,9 @@ def _verified_metric_source(metric: Dict[str, Any], parsed: Dict[str, Any],
         located = _locate_quote(metric["quote"], parsed)
         if located is not None and not located["segment"].get("text_incomplete"):
             segment = located["segment"]
-            applicability = _trailing_subject_of(
-                segment["text"][:located["start"]])
+            applicability = (
+                _trailing_subject_of(segment["text"][:located["start"]])
+                or segment.get("leading_subject") or "")
             return {"source_text": located["source_text"],
                     "locator": {"kind": segment["kind"], "number": segment["number"],
                                 "label": _segment_label(segment)},
