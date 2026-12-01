@@ -1027,6 +1027,12 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
                 raise PersonalPageError("该案件没有可回查的原件。", code="not_found")
             filename = str(document.get("filename") or "announcement")
             expected_sha = str(document.get("sha256") or "")
+            if not expected_sha:
+                raise PersonalPageError(
+                    "案件缺少原件摘要，拒绝返回。",
+                    code="file_validation",
+                    http_status=409,
+                )
             root = Path(store.db_path).resolve().parent
             candidates = []
             if document.get("path"):
@@ -1047,21 +1053,32 @@ class _TaskBoardHandler(BaseHTTPRequestHandler):
                     break
             if resolved is None:
                 raise PersonalPageError("原件文件缺失，无法回查。", code="not_found")
-            data = resolved.read_bytes()
             limit = int(personal_limits(self.server.board_config)["max_upload_bytes"])
+            try:
+                stored_size = resolved.stat().st_size
+            except OSError:
+                raise PersonalPageError("原件文件缺失，无法回查。", code="not_found")
+            if stored_size > limit:
+                raise PersonalPageError(
+                    "原件超过页面可回查大小上限。", code="file_validation", http_status=413
+                )
+            data = resolved.read_bytes()
             if len(data) > limit:
                 raise PersonalPageError(
                     "原件超过页面可回查大小上限。", code="file_validation", http_status=413
                 )
-            if expected_sha and hashlib.sha256(data).hexdigest() != expected_sha:
+            if hashlib.sha256(data).hexdigest() != expected_sha:
                 raise PersonalPageError(
                     "原件摘要与案件记录不一致，拒绝返回。",
                     code="file_validation",
                     http_status=409,
                 )
+            document_format = str(document.get("format") or "").strip().lower()
+            if not document_format and Path(filename).suffix.lower() == ".pdf":
+                document_format = "pdf"
             content_type = (
                 "application/pdf"
-                if resolved.suffix.lower() == ".pdf"
+                if document_format == "pdf"
                 else "text/plain; charset=utf-8"
             )
             self._send(200, data, content_type, extra_headers={

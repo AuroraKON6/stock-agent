@@ -349,8 +349,11 @@ class PersonalCaseHttpTests(PersonalPageTestBase):
         self.assertEqual(status, 200)
         self.assertEqual(raw, document)
         self.assertTrue(headers.get("Content-Type", "").startswith("application/pdf"))
+        stored = list(self.documents_dir.iterdir())
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0].suffix, "")
 
-    def test_original_missing_metadata_is_not_found(self):
+    def test_original_missing_metadata_is_rejected(self):
         self.stub.document_dir = None
         status, _headers, created = self._create()
         self.assertEqual(status, 200)
@@ -358,8 +361,32 @@ class PersonalCaseHttpTests(PersonalPageTestBase):
         status, _headers, payload = self._json(
             "GET", "/api/v1/personal/cases/{0}/document".format(case_id)
         )
-        self.assertEqual(status, 404)
-        self.assertEqual(payload["error"]["code"], "not_found")
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"]["code"], "file_validation")
+
+    def test_missing_digest_never_returns_original(self):
+        self.stub.omit_document_sha = True
+        status, _headers, created = self._create()
+        self.assertEqual(status, 200)
+        case_id = created["case"]["case_id"]
+        status, _headers, payload = self._json(
+            "GET", "/api/v1/personal/cases/{0}/document".format(case_id)
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"]["code"], "file_validation")
+        self.assertNotIn("营业收入", json.dumps(payload, ensure_ascii=False))
+
+    def test_oversized_stored_original_is_rejected(self):
+        status, _headers, created = self._create()
+        self.assertEqual(status, 200)
+        case_id = created["case"]["case_id"]
+        stored = list(self.documents_dir.iterdir())[0]
+        stored.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+        status, _headers, payload = self._json(
+            "GET", "/api/v1/personal/cases/{0}/document".format(case_id)
+        )
+        self.assertEqual(status, 413)
+        self.assertEqual(payload["error"]["code"], "file_validation")
 
     def test_tampered_original_is_rejected(self):
         status, _headers, created = self._create()

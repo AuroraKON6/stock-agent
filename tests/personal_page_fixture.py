@@ -25,9 +25,11 @@ def _now() -> str:
 
 class StubPersonalResearch:
     def __init__(self, *, xss: bool = False, result_error: str = "",
-                 document_dir: Optional[Path] = None) -> None:
+                 document_dir: Optional[Path] = None,
+                 omit_document_sha: bool = False) -> None:
         self._lock = threading.Lock()
         self.document_dir = Path(document_dir) if document_dir else None
+        self.omit_document_sha = omit_document_sha
         self._counter = itertools.count(1)
         self._cases: Dict[str, Dict[str, Any]] = {}
         self.calls: List[Dict[str, Any]] = []
@@ -57,11 +59,19 @@ class StubPersonalResearch:
             document_meta: Dict[str, Any] = {"filename": filename}
             if self.document_dir is not None and document:
                 sha = hashlib.sha256(document).hexdigest()
-                suffix = Path(filename).suffix or ".bin"
+                document_format = (
+                    "pdf" if Path(filename).suffix.lower() == ".pdf" else "html"
+                )
                 self.document_dir.mkdir(parents=True, exist_ok=True)
-                path = self.document_dir / (sha + suffix)
+                # KONM-203 stores the content-addressed file under its bare
+                # digest; the format lives in metadata, not the path suffix.
+                path = self.document_dir / sha
                 path.write_bytes(document)
-                document_meta.update({"sha256": sha, "path": str(path)})
+                document_meta.update({
+                    "sha256": sha, "format": document_format, "path": str(path),
+                })
+                if self.omit_document_sha:
+                    document_meta.pop("sha256", None)
                 try:
                     relative = path.resolve().relative_to(
                         Path(store.db_path).resolve().parent)
