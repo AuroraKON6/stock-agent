@@ -474,10 +474,20 @@ class PersonalResearchCaseTests(unittest.TestCase):
             "持股期限在1个月以上至1年（含1年）的境内个人投资者免税负",
             "持股期限在1个月以上至1年（含1年）的境内个人投资者税负除外",
             "持股期限在1个月以上至1年（含1年）的境内个人投资者税负 excluded",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者实际税负之外",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者实际税负以外",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者不适用税负",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者未确认税负",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者无适用税负",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者非适用税负",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者勿按税负",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者别计税负",
         ):
             self.assertFalse(_metric_name_is_affirmative(name), name)
         self.assertTrue(_metric_name_is_affirmative("total revenue"))
         self.assertTrue(_metric_name_is_affirmative("net profit"))
+        self.assertTrue(_metric_name_is_affirmative("每股现金红利"))
+        self.assertTrue(_metric_name_is_affirmative("沪股通税后每股红利"))
         self.assertFalse(_metric_name_is_affirmative("excluded"))
 
     def test_predicate_negation_scan_blocks_numeric_claims(self):
