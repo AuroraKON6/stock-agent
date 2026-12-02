@@ -467,6 +467,18 @@ class PersonalResearchCaseTests(unittest.TestCase):
             "持股期限在1个月以上至1年（含1年）的境内个人投资者除外"))
         self.assertFalse(_metric_name_is_affirmative(
             "持股期限在1个月以上至1年（含1年）的境内个人投资者排除在外"))
+        # 排除/豁免语义出现在指标名中段、名词之前或名词之后时，整名不可采信。
+        for name in (
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者除外税负",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者排除税负",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者免税负",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者税负除外",
+            "持股期限在1个月以上至1年（含1年）的境内个人投资者税负 excluded",
+        ):
+            self.assertFalse(_metric_name_is_affirmative(name), name)
+        self.assertTrue(_metric_name_is_affirmative("total revenue"))
+        self.assertTrue(_metric_name_is_affirmative("net profit"))
+        self.assertFalse(_metric_name_is_affirmative("excluded"))
 
     def test_predicate_negation_scan_blocks_numeric_claims(self):
         from stock_agent.personal_research import _predicate_negated

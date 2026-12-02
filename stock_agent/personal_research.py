@@ -1240,9 +1240,14 @@ def _has_value_number(text: str) -> bool:
     return bool(_value_positions(str(text)))
 
 
+_METRIC_NAME_EXCLUSIONS = ("除外", "排除", "免")
+
+
 def _metric_name_is_affirmative(name: str) -> bool:
-    """指标名必须以指标名词结尾（ASCII 名称同样走名词短语校验）。"""
+    """指标名必须是名词短语，且整名不得含排除/豁免语义。"""
     if not name:
+        return False
+    if any(token in name for token in _METRIC_NAME_EXCLUSIONS):
         return False
     stripped = name.strip()
     if re.fullmatch(r"[A-Za-z0-9_ .\-]+", stripped):
